@@ -1,0 +1,930 @@
+package momoi.mod.qqpro.bot
+
+import com.tencent.qqnt.kernel.nativeinterface.MsgElement
+import com.tencent.qqnt.kernel.nativeinterface.MsgRecord
+import com.tencent.qqnt.msg.api.impl.MsgUtilApiImpl
+import momoi.mod.qqpro.enums.ChatType
+import momoi.mod.qqpro.util.Utils
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+
+/**
+ * 手表本地 AI 机器人。
+ *
+ * ```
+ * QQ 内核 ──onRecvMsg──▶ BotEngine ──写入会话上下文──▶ 模型（自己决定回不回/发几条/发表情）
+ *                                                        │
+ *                     ┌──────[已读]：不回 ────────────────┤
+ *                     └────── 文字 / 系统表情 / 表情包 ◀──┘ ──▶ KernelBridge ──▶ QQ 内核
+ * ```
+ *
+ * 三条主线：
+ *  1. **AI 自己决定回不回**：群聊不再要求 @，每条消息都交给模型判断，它只输出 `[已读]` 就不发；
+ *     私聊同样允许已读不回。回复可按行拆成多条气泡连发。
+ *  2. **长期记忆**：每个会话的上下文持久化在本地；攒够门槛后由 [MemoryCompressor] 整理成
+ *     一条条「事件」写进记忆文档（幂律衰减、提起加深、情绪固化），下次对话自动带上。
+ *  3. **表情包**：模型可以在气泡里写 `[表情:微笑]` 发 QQ 系统表情，或 `[表情:包名]` /
+ *     `[表情:随机]` 发表情包里已同步的商城表情。
+ *
+ * 模型调用都在单线程 worker 上串行执行；记忆整理在单独的 memoryWorker 上，互不阻塞。
+ */
+object BotEngine : KernelBridge.Sink {
+
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable).apply { isDaemon = true; name = "bot-ai" }
+    }
+    private val memoryWorker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable).apply { isDaemon = true; name = "bot-memory" }
+    }
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable).apply { isDaemon = true; name = "bot-scheduler" }
+    }
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var lastIncoming: String = ""
+    @Volatile
+    private var lastReply: String = ""
+    @Volatile
+    private var lastError: String = ""
+    @Volatile
+    private var lastDecision: String = ""
+
+    private val handled = AtomicInteger(0)
+    private val readAway = AtomicInteger(0)
+
+    private val attaching = AtomicBoolean(false)
+    private val startedAt = AtomicLong(0L)
+    private var healthFuture: ScheduledFuture<*>? = null
+    private var pollFuture: ScheduledFuture<*>? = null
+    /** 候选群（peerUid）：来自白名单、历史会话与群列表；轮询拉取最新消息兜底同步。 */
+    private val groupPeers = ConcurrentHashMap<String, Boolean>()
+    private val groupPolled = ConcurrentHashMap<String, Boolean>()
+    private val pollCursor = AtomicInteger(0)
+
+    private val SAVE_TAG = Regex("""[\[【［]\s*(?:存|保存|收藏)\s*表情\s*[\]】］]""")
+
+    /** 最近见过的消息 id，防内核重复投递触发两次。 */
+    private val seen = object : LinkedHashMap<Long, Long>(256, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Long>?): Boolean = size > 2000
+    }
+
+    /** 自己发出去的消息 id（旧版「回复我的消息」触发规则用）。 */
+    private val sentIds = HashMap<String, ArrayDeque<Long>>()
+
+    /** 已经给这会话排过决策的任务：连续多条消息只排一次，worker 执行时自然看到全部。 */
+    private val pending = ConcurrentHashMap<String, Boolean>()
+
+    // ── lifecycle ───────────────────────────────────────────────────────────────
+
+    fun startIfEnabled() {
+        if (BotConfig.enabled.value && BotConfig.autoStart.value) start()
+    }
+
+    fun start() {
+        if (running) return
+        running = true
+        lastError = ""
+        startedAt.set(System.currentTimeMillis())
+        attachKernel()
+        startTickers()
+        refreshGroupCandidates()
+        if (BotConfig.stickerEnabled.value || BotConfig.favEmojiEnabled.value) {
+            BotStickers.refreshAsync()
+            BotStickers.ensureDescribedAsync()
+        }
+        Utils.log("bot: started (${BotConfig.describe()})")
+    }
+
+    fun stop() {
+        if (!running) return
+        running = false
+        pending.clear()
+        stopTickers()
+        runCatching { KernelBridge.stopListening() }
+        Utils.log("bot: stopped")
+    }
+
+    fun restart() {
+        stop()
+        start()
+    }
+
+    /** 网络回来了：确保内核仍挂载；HTTP 请求本身就是按次的，不需要重建。 */
+    fun reconnect() {
+        if (!running) return
+        if (!KernelBridge.isHealthy()) {
+            runCatching { KernelBridge.stopListening() }
+            attachKernel()
+        }
+        Utils.log("bot: reconnected")
+    }
+
+    fun isRunning(): Boolean = running
+
+    /** 清空全部长期记忆与会话上下文（设置页按钮）。 */
+    fun clearAllMemory() {
+        memoryWorker.execute {
+            runCatching {
+                BotMemoryStore.clearAll()
+                BotSessionStore.clearAll()
+            }.onFailure { Utils.log("bot: clear memory failed: $it") }
+        }
+    }
+
+    private fun attachKernel() {
+        if (!running) return
+        if (!attaching.compareAndSet(false, true)) return
+        Thread {
+            try {
+                var attempts = 0
+                while (running && !KernelBridge.isHealthy() && attempts < 300) {
+                    if (KernelBridge.ready()) {
+                        runCatching { KernelBridge.stopListening() }
+                        val ok = runCatching { KernelBridge.startListening(this) }
+                            .onFailure { Utils.log("bot: kernel attach failed: $it") }
+                            .isSuccess
+                        if (ok && KernelBridge.isHealthy()) break
+                    }
+                    attempts++
+                    try {
+                        Thread.sleep(2_000)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+                if (attempts >= 300) Utils.log("bot: kernel never became ready; waiting for health tick")
+            } finally {
+                attaching.set(false)
+            }
+        }.apply {
+            isDaemon = true
+            name = "bot-attach"
+        }.start()
+    }
+
+    // ── tickers (health / group sync) ──────────────────────────────────────────
+
+    private fun startTickers() {
+        stopTickers()
+        // 监听器健康检查：内核重登 / session 变化 / 监听被回收时重新挂载。
+        healthFuture = scheduler.scheduleWithFixedDelay({
+            if (running) {
+                runCatching {
+                    if (!KernelBridge.isHealthy()) {
+                        Utils.log("bot: kernel unhealthy, re-attaching")
+                        attachKernel()
+                    }
+                }.onFailure { Utils.log("bot: health tick failed: $it") }
+            }
+        }, 15, 20, TimeUnit.SECONDS)
+        // 群聊消息兜底同步：轮询本地库里最新消息，补上推送漏掉的群消息。
+        pollFuture = scheduler.scheduleWithFixedDelay({
+            if (running && BotConfig.groupEnabled.value) {
+                runCatching { pollNextGroup() }.onFailure { Utils.log("bot: group poll failed: $it") }
+            }
+        }, 4, 2, TimeUnit.SECONDS)
+    }
+
+    private fun stopTickers() {
+        runCatching { healthFuture?.cancel(false) }
+        runCatching { pollFuture?.cancel(false) }
+        healthFuture = null
+        pollFuture = null
+    }
+
+    private fun refreshGroupCandidates() {
+        BotConfig.ids(BotConfig.allowGroups.value).forEach { groupPeers[it.toString()] = true }
+        BotSessionStore.knownGroupPeers().forEach { groupPeers[it] = true }
+        if (!BotConfig.groupEnabled.value) return
+        runCatching {
+            BotContacts.loadGroups { list ->
+                if (list.isNotEmpty()) {
+                    list.forEach { groupPeers[it.code.toString()] = true }
+                    Utils.log("bot: group candidates=${groupPeers.size}")
+                }
+            }
+        }.onFailure { Utils.log("bot: refreshGroupCandidates failed: $it") }
+    }
+
+    private fun pollNextGroup() {
+        if (!KernelBridge.isHealthy()) return
+        val keys = groupPeers.keys.toList()
+        if (keys.isEmpty()) return
+        val idx = (pollCursor.getAndIncrement() and 0x7fffffff) % keys.size
+        val peer = keys[idx]
+        val first = groupPolled.putIfAbsent(peer, true) == null
+        // 第一次轮询只把较新的消息当新消息，更早的历史消息只回填上下文、不触发回复。
+        val cutoff = if (first) System.currentTimeMillis() - 20_000L else 0L
+        KernelBridge.latestGroupMessages(peer, 12) { raw ->
+            if (raw.isEmpty() || !running) return@latestGroupMessages
+            val list = raw.sortedWith(compareBy({ it.msgTime }, { it.msgSeq }))
+            list.forEach { r ->
+                if (isSeen(r.msgId)) return@forEach
+                val old = first && r.msgTime > 0 && r.msgTime < cutoff
+                if (old) {
+                    markSeen(r.msgId)
+                    worker.execute {
+                        if (running) runCatching { backfillGroup(r) }.onFailure { Utils.log("bot: backfill failed: $it") }
+                    }
+                } else {
+                    onMessage(r, false)
+                }
+            }
+        }
+    }
+
+    /** 把旧群消息写进上下文（已标记 handled），让模型有聊到一半的背景，但不会回复陈年旧消息。 */
+    private fun backfillGroup(record: MsgRecord) {
+        val msg = KernelBridge.parse(record)
+        val selfUid = KernelBridge.selfUid()
+        val selfUin = KernelBridge.selfUin()
+        if ((selfUid.isNotEmpty() && msg.senderUid == selfUid) || (msg.senderUin != 0L && msg.senderUin == selfUin)) return
+        val body = msg.text.trim().ifEmpty { if (msg.pics.isNotEmpty()) "[图片]" else return }
+        val clipped = clip(body, BotConfig.maxInputChars.value.coerceIn(100, 20_000))
+        val session = BotSessionStore.get(
+            key = msg.key,
+            isGroup = msg.isGroup,
+            peerUid = msg.peerUid,
+            peerUin = msg.peerUin,
+            title = if (msg.isGroup) "群 ${msg.peerUin}" else msg.senderName,
+        )
+        if (BotSessionStore.hasMsgId(session, msg.msgId)) return
+        val at = if (msg.msgTime > 0) msg.msgTime else System.currentTimeMillis()
+        BotSessionStore.append(session, "user", turnTextFor(msg, clipped), at, msg.msgId, msg.senderUid, msg.pics)
+        session.handledUpToId = maxOf(session.handledUpToId, BotSessionStore.lastId(session))
+        BotSessionStore.save(session)
+    }
+
+    private fun isSeen(msgId: Long): Boolean = synchronized(seen) { seen.containsKey(msgId) }
+
+    private fun markSeen(msgId: Long) {
+        synchronized(seen) { seen[msgId] = System.currentTimeMillis() }
+    }
+
+    // ── kernel sink ─────────────────────────────────────────────────────────────
+
+    override fun onMessage(record: MsgRecord, sentByUs: Boolean) {
+        synchronized(seen) {
+            if (seen.containsKey(record.msgId)) return
+            seen[record.msgId] = System.currentTimeMillis()
+        }
+        val msg = runCatching { KernelBridge.parse(record) }.getOrNull() ?: return
+        val selfUid = KernelBridge.selfUid()
+        val isSelf = sentByUs || (selfUid.isNotEmpty() && msg.senderUid == selfUid) || msg.senderUin == KernelBridge.selfUin()
+        if (isSelf) {
+            if (msg.msgId != 0L) rememberSent(msg.key, msg.msgId)
+            return
+        }
+        if (!running || !BotConfig.enabled.value) return
+        if (!BotConfig.allowed(msg.groupId, msg.senderUin)) return
+        if (msg.isGroup) {
+            if (!BotConfig.groupEnabled.value) return
+            if (msg.peerUid.isNotBlank()) groupPeers[msg.peerUid] = true
+        } else {
+            if (!BotConfig.privateEnabled.value) return
+        }
+        // 别人发来的商城表情自动存进机器人的收藏表情库，之后概括完就能主动发出来。
+        msg.stickerRef?.let { BotStickers.saveIncomingAsync(it, msg.stickerName) }
+
+        val text = msg.text.trim()
+        if (text.isEmpty() && msg.pics.isEmpty()) return
+        val body = text.ifEmpty { "[图片]" }
+        val clipped = clip(body, BotConfig.maxInputChars.value.coerceIn(100, 20_000))
+        lastIncoming = "${msg.senderName}: ${clipped.take(40)}"
+
+        val session = BotSessionStore.get(
+            key = msg.key,
+            isGroup = msg.isGroup,
+            peerUid = msg.peerUid,
+            peerUin = msg.peerUin,
+            title = if (msg.isGroup) "群 ${msg.peerUin}" else msg.senderName,
+        )
+        val turnText = turnTextFor(msg, clipped)
+        val at = if (msg.msgTime > 0) msg.msgTime else System.currentTimeMillis()
+        BotSessionStore.append(session, "user", turnText, at, msg.msgId, msg.senderUid, msg.pics)
+
+        // Legacy mode: group messages only trigger a reply when @ / prefix / reply-to-bot.
+        if (msg.isGroup && !BotConfig.groupAutoDecide.value && !legacyTrigger(msg, clipped)) {
+            return
+        }
+
+        val settle = if (msg.isGroup) BotConfig.groupSettleMs.value.coerceIn(0, 10_000).toLong() else 0L
+        scheduleDecision(session, settle)
+    }
+
+    /** 给模型看的单条消息文本：带被回复消息摘要，群聊带发言人。 */
+    private fun turnTextFor(msg: KernelBridge.Incoming, body: String): String {
+        val sb = StringBuilder()
+        if (msg.replyMsgId != 0L || msg.replyText.isNotEmpty()) {
+            val preview = msg.replyText.replace('\n', ' ').trim().take(100)
+            sb.append("（回复").append(if (preview.isEmpty()) "消息" else "「$preview」").append("）")
+        }
+        sb.append(body)
+        return if (msg.isGroup) "${msg.senderName}: $sb" else sb.toString()
+    }
+
+    override fun onKicked() {
+        lastError = "QQ 已掉线，等待重新登录"
+        Utils.log("bot: kicked off line")
+    }
+
+    private fun legacyTrigger(msg: KernelBridge.Incoming, text: String): Boolean {
+        if (!BotConfig.requireAt.value) return true
+        if (msg.mentionedSelf) return true
+        if (msg.replyMsgId != 0L && sentIds[msg.key]?.contains(msg.replyMsgId) == true) return true
+        return BotConfig.prefixList().any { p -> text.startsWith(p, ignoreCase = true) }
+    }
+
+    private fun clip(text: String, max: Int): String =
+        if (text.length <= max) text else text.substring(0, max) + "…"
+
+    private fun rememberSent(key: String, id: Long) {
+        val q = sentIds.getOrPut(key) { ArrayDeque() }
+        q.addLast(id)
+        while (q.size > 32) q.removeFirst()
+    }
+
+    // ── scheduling ──────────────────────────────────────────────────────────────
+
+    /** 安排一次决策；同一会话已有排队则跳过（那次执行会看到所有新消息）。 */
+    private fun scheduleDecision(session: BotSession, delayMs: Long) {
+        val key = session.key
+        if (pending.putIfAbsent(key, true) != null) return
+        val delay = delayMs.coerceAtLeast(0L)
+        try {
+            scheduler.schedule({
+                pending.remove(key)
+                worker.execute {
+                    if (running && BotConfig.enabled.value) decide(session)
+                }
+            }, delay, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            pending.remove(key)
+            Utils.log("bot: schedule failed: $t")
+        }
+    }
+
+    // ── one decision ────────────────────────────────────────────────────────────
+
+    private fun decide(session: BotSession) {
+        if (!running || !BotConfig.enabled.value) return
+        if (!BotSessionStore.hasPendingUser(session)) return
+
+        val isGroup = session.isGroup
+        val now = System.currentTimeMillis()
+
+        // 群聊冷却：避免模型在群里连续刷屏，也省请求；到点再看新消息
+        val cooldownMs = if (isGroup) BotConfig.replyCooldownSec.value.coerceIn(0, 120) * 1000L else 0L
+        if (cooldownMs > 0 && session.lastReplyAt > 0 && now - session.lastReplyAt < cooldownMs) {
+            scheduleDecision(session, cooldownMs - (now - session.lastReplyAt) + 200)
+            return
+        }
+
+        val snapshotEndId = BotSessionStore.lastId(session)
+        val handledBefore = session.handledUpToId
+        val contextLimit = if (isGroup) {
+            BotConfig.groupContextTurns.value.coerceIn(4, 60)
+        } else {
+            (BotConfig.historyTurns.value.coerceIn(0, 20) * 2).coerceAtLeast(2)
+        }
+        val history = BotSessionStore.snapshot(session, contextLimit)
+        if (history.isEmpty()) return
+
+        val messages = ArrayList<LlmClient.Turn>()
+        messages += LlmClient.Turn("system", buildSystemPrompt(session, now))
+        var imageBudget = if (BotConfig.visionEnabled.value) 2 else 0
+        var newHeaderInserted = false
+        history.forEach { t ->
+            val isNew = t.role == "user" && t.id > handledBefore
+            if (isNew && !newHeaderInserted) {
+                messages += LlmClient.Turn("user", NEW_MESSAGES_MARKER)
+                newHeaderInserted = true
+            }
+            val role = if (t.role == "assistant") "assistant" else "user"
+            val content = if (role == "user" && t.msgId != 0L) "[#${t.msgId}] ${t.text}" else t.text
+            val images = ArrayList<String>()
+            if (isNew && imageBudget > 0 && t.pics.isNotEmpty()) {
+                for (ref in t.pics) {
+                    if (imageBudget <= 0) break
+                    val url = BotImage.dataUrl(ref)
+                    if (url != null) {
+                        images += url
+                        imageBudget--
+                    }
+                }
+            }
+            messages += LlmClient.Turn(role, content, images)
+        }
+        // 最后一句话是给模型的「此刻提示」，不属于聊天记录，不写回会话
+        messages += LlmClient.Turn("user", finalHint(session, now))
+
+        val reply = try {
+            LlmClient.chat(messages)
+        } catch (e: LlmClient.LlmException) {
+            lastError = e.message ?: "模型调用失败"
+            Utils.log("bot: chat failed: ${e.message}")
+            // 这批消息已经交给过模型（哪怕失败了），标记为已处理，避免下次新消息到来时
+            // 把旧消息（尤其是旧消息里的关键词/@）当成新消息反复触发回复。
+            abandonPending(session, snapshotEndId)
+            return
+        } catch (t: Throwable) {
+            lastError = "模型调用异常：${t.message ?: t.javaClass.simpleName}"
+            Utils.log("bot: chat crashed: $t")
+            abandonPending(session, snapshotEndId)
+            return
+        }
+
+        // [存表情]：把最近消息里的图片/表情存进收藏库，标记本身不发给对方
+        var body = reply
+        if (SAVE_TAG.containsMatchIn(body)) {
+            val refs = BotSessionStore.recentPics(session, 6)
+            refs.take(3).forEach { BotStickers.saveIncomingAsync(it) }
+            body = SAVE_TAG.replace(body, "").trim()
+            if (body.isEmpty()) body = if (refs.isEmpty()) "没找到可以存的表情" else "存好了"
+            lastDecision = if (refs.isEmpty()) "没有可存的表情" else "已存表情"
+        }
+
+        // 模型决定不回
+        if (BotReply.isSilent(body)) {
+            lastDecision = "已读不回"
+            lastError = ""
+            readAway.incrementAndGet()
+            session.lastDecisionAt = System.currentTimeMillis()
+            session.handledUpToId = maxOf(session.handledUpToId, snapshotEndId)
+            BotSessionStore.save(session)
+            scheduleMemory(session)
+            return
+        }
+
+        val maxReply = BotConfig.maxReplyChars.value.coerceIn(50, 5_000)
+        val bubbles = BotReply.parse(body, BotConfig.maxBubbles.value, maxReply)
+        if (bubbles.isEmpty()) {
+            lastDecision = "已读不回"
+            lastError = ""
+            readAway.incrementAndGet()
+            session.lastDecisionAt = System.currentTimeMillis()
+            session.handledUpToId = maxOf(session.handledUpToId, snapshotEndId)
+            BotSessionStore.save(session)
+            scheduleMemory(session)
+            return
+        }
+
+        var sentAny = false
+        var fail = ""
+        for ((i, bubble) in bubbles.withIndex()) {
+            if (i > 0) {
+                // 连发气泡之间留一点停顿，像真人一条条按出来
+                try {
+                    Thread.sleep(320L + Random.nextLong(480L))
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            if (!running || !BotConfig.enabled.value) break
+            val ok = sendBubble(session, bubble)
+            if (ok) {
+                sentAny = true
+            } else {
+                fail = "发送失败"
+                break
+            }
+        }
+
+        if (!sentAny) {
+            lastError = fail.ifBlank { "发送失败" }
+            return
+        }
+
+        val outText = BotReply.historyText(bubbles)
+        BotSessionStore.append(session, "assistant", outText, System.currentTimeMillis())
+        session.lastReplyAt = System.currentTimeMillis()
+        session.lastDecisionAt = System.currentTimeMillis()
+        session.handledUpToId = maxOf(session.handledUpToId, snapshotEndId)
+        BotSessionStore.save(session)
+        handled.incrementAndGet()
+        lastReply = outText.replace('\n', ' ').take(60)
+        lastDecision = ""
+        lastError = ""
+        scheduleMemory(session)
+    }
+
+    private fun abandonPending(session: BotSession, upToId: Long) {
+        session.handledUpToId = maxOf(session.handledUpToId, upToId)
+        session.lastDecisionAt = System.currentTimeMillis()
+        BotSessionStore.save(session)
+    }
+
+    // ── prompt ──────────────────────────────────────────────────────────────────
+
+    private fun buildSystemPrompt(session: BotSession, now: Long): String = buildString {
+        val persona = BotConfig.systemPrompt.value.trim()
+        if (persona.isNotEmpty()) append(persona).append("\n\n")
+
+        append(CHAT_RULES).append("\n\n")
+        append(if (session.isGroup) GROUP_RULES else PRIVATE_RULES).append("\n\n")
+        append(INTERACTION_RULES).append("\n\n")
+        if (BotConfig.visionEnabled.value) {
+            append("【图片】对方发来的图片如果随消息一起给你看，直接结合图片内容回应即可；看不到时不要假装看到了。\n\n")
+        }
+
+        val emoji = emojiRules()
+        if (emoji.isNotEmpty()) append(emoji).append("\n\n")
+
+        if (BotConfig.memoryEnabled.value) {
+            val entries = BotMemoryStore.entries(session.key)
+            val rendered = MemoryRender.render(entries, now, BotConfig.memoryMaxInject.value.coerceIn(0, 50))
+            if (rendered.isNotBlank()) {
+                append("【你记得的事】（自然地在聊天里用，不要背给对方听，也不要说“我记得”）\n")
+                append(rendered).append("\n\n")
+            }
+        }
+
+        append("【现在】").append(timeText(now))
+        if (session.isGroup) {
+            append("，你在群聊「").append(session.title.ifBlank { session.peerUin.toString() }).append("」里")
+        } else if (session.title.isNotBlank()) {
+            append("，正在和「").append(session.title).append("」私聊")
+        }
+        append("。\n")
+    }
+
+    private fun emojiRules(): String = buildString {
+        val allowEmoji = BotConfig.emojiEnabled.value
+        val allowSticker = BotConfig.stickerEnabled.value
+        val allowFav = BotConfig.favEmojiEnabled.value
+        if (!allowEmoji && !allowSticker && !allowFav) return ""
+        append("【表情】\n可以在消息里穿插表情，格式就写 [表情:编号或名字]，系统会自动变成表情发出去。\n")
+        append("表情是聊天的一部分，鼓励主动用：气氛合适、想表达情绪/开玩笑/回应表情时，就主动加一个 [表情:编号] 或 [表情:随机]，不用等对方要求；也可以单独发一行 [表情:编号]。\n")
+        append("一条消息最多一个表情，不用每条都塞，但可以经常用（大约每两三条回复配一个贴切的）。\n")
+        append("别人发来的表情包会自动存进你的收藏表情库，等下面的概括出现后也能用 [表情:f编号] 发出来；对方让你「存表情」时，在回复里写 [存表情]，系统会保存这次会话里最近的图片/表情且不会把这个标记发出去。\n")
+        if (allowEmoji) {
+            append("可用系统表情：").append(BotStickers.promptFaceNames()).append("。\n")
+        }
+        if (allowSticker || allowFav) {
+            val catalog = BotStickers.catalog()
+            if (catalog.isNotEmpty()) {
+                append("可用表情清单（编号=画面或含义，挑和当前语境最贴切的一个，例如 [表情:m3] 或 [表情:f2]，不要硬套）：\n")
+                append(catalog).append("\n")
+                append("也可以写 [表情:随机] 随机发一张表情或表情包。\n")
+            } else {
+                append("也可以写 [表情:随机] 随机发一张表情或表情包。\n")
+            }
+        }
+    }
+
+    private fun finalHint(session: BotSession, now: Long): String {
+        val clock = hourMinute(now)
+        return if (session.isGroup) {
+            "（系统提示，群里的人看不到这条消息）现在是 $clock。只看上面【本次新收到的消息】决定要不要在这个群里说话：" +
+                "新消息跟你有关或接得上才接；上面的旧聊天记录只是背景，旧消息里出现过你的名字、@ 或关键词不代表现在在叫你，不要因此回复。" +
+                "想接话就直接按格式发；不想接就只输出 [已读]，不要解释。"
+        } else {
+            "（系统提示，对方看不到这条消息）现在是 $clock。请回复上面【本次新收到的消息】；" +
+                "不想回或没什么可说的，就只输出 [已读]，不要解释。"
+        }
+    }
+
+    private fun timeText(now: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = now }
+        val date = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(now))
+        val part = when (cal.get(Calendar.HOUR_OF_DAY)) {
+            in 5..8 -> "清早"
+            in 9..10 -> "上午"
+            in 11..12 -> "中午"
+            in 13..16 -> "下午"
+            in 17..18 -> "傍晚"
+            in 19..21 -> "晚上"
+            else -> "夜里"
+        }
+        return "$date（$part）"
+    }
+
+    private fun hourMinute(now: Long): String =
+        runCatching {
+            val cal = Calendar.getInstance().apply { timeInMillis = now }
+            "%02d:%02d".format(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+        }.getOrDefault("")
+
+    // ── sending ─────────────────────────────────────────────────────────────────
+
+    private fun sendBubble(session: BotSession, bubble: Bubble): Boolean {
+        val chatType = if (session.isGroup) ChatType.GROUP else ChatType.PRIVATE
+        val textParts = ArrayList<OutPart>()
+        val media = ArrayList<OutPart>()
+        bubble.parts.forEach {
+            if (it is OutPart.Sticker || it is OutPart.Fav) media.add(it) else textParts.add(it)
+        }
+        val replyTo = bubble.replyTo
+        val replySenderUid = if (replyTo != 0L) BotSessionStore.senderUidOf(session, replyTo) else ""
+        if (textParts.isNotEmpty()) {
+            if (!sendTextAndFaces(chatType, session, textParts, replyTo, replySenderUid)) return false
+            if (media.isNotEmpty()) sleepQuietly(300L)
+        }
+        media.forEachIndexed { idx, m ->
+            if (idx > 0) sleepQuietly(350L)
+            val ok = when (m) {
+                is OutPart.Sticker -> sendSticker(chatType, session.peerUid, m)
+                is OutPart.Fav -> sendFav(chatType, session.peerUid, m)
+                else -> true
+            }
+            if (!ok) return false
+        }
+        return true
+    }
+
+    /**
+     * 一条消息里混合文字、系统表情、@ 与引用回复。长文本按 [TEXT_CHUNK] 字分片，逐片发出——
+     * QQ 单条消息有长度上限，不切片会被内核拒绝或截断；引用只挂在第一片上。
+     */
+    private fun sendTextAndFaces(
+        chatType: Int,
+        session: BotSession,
+        parts: List<OutPart>,
+        replyTo: Long = 0L,
+        replySenderUid: String = "",
+    ): Boolean {
+        val chunks = chunkParts(parts)
+        if (chunks.isEmpty()) return true
+        for ((i, chunk) in chunks.withIndex()) {
+            if (i > 0) sleepQuietly(250L)
+            if (!sendPartsOnce(chatType, session, chunk, if (i == 0) replyTo else 0L, replySenderUid)) return false
+        }
+        return true
+    }
+
+    /** 把文字按 [TEXT_CHUNK] 切段，系统表情/@ 按原顺序保留在所在的段里。 */
+    private fun chunkParts(parts: List<OutPart>): List<List<OutPart>> {
+        val chunks = ArrayList<List<OutPart>>()
+        var cur = ArrayList<OutPart>()
+        var len = 0
+        fun flush() {
+            if (cur.isNotEmpty()) {
+                chunks.add(cur)
+                cur = ArrayList()
+                len = 0
+            }
+        }
+        parts.forEach { p ->
+            when (p) {
+                is OutPart.Text -> {
+                    var text = p.text
+                    while (text.isNotEmpty()) {
+                        val room = TEXT_CHUNK - len
+                        if (room <= 0) {
+                            flush()
+                            continue
+                        }
+                        if (text.length <= room) {
+                            cur.add(OutPart.Text(text))
+                            len += text.length
+                            text = ""
+                        } else {
+                            var cut = room
+                            // 尽量在换行或句末断开，不把一个句子拦腰截断
+                            val window = text.substring(0, room)
+                            for (mark in charArrayOf('\n', '。', '！', '？', '!', '?', '；', ';')) {
+                                val idx = window.lastIndexOf(mark)
+                                if (idx >= room / 2) {
+                                    cut = idx + 1
+                                    break
+                                }
+                            }
+                            cur.add(OutPart.Text(text.substring(0, cut)))
+                            len += cut
+                            text = text.substring(cut)
+                            flush()
+                        }
+                    }
+                }
+                else -> {
+                    cur.add(p)
+                    len += 8
+                }
+            }
+        }
+        flush()
+        return chunks
+    }
+
+    /** 把一个分片内的文字/系统表情/@/引用拼成同一个 MsgElements 一次发出。 */
+    private fun sendPartsOnce(
+        chatType: Int,
+        session: BotSession,
+        parts: List<OutPart>,
+        replyTo: Long,
+        replySenderUid: String,
+    ): Boolean {
+        val api = MsgUtilApiImpl.instance
+        val elements = ArrayList<MsgElement>()
+        if (replyTo != 0L) {
+            KernelBridge.replyElement(replyTo, replySenderUid)?.let { elements.add(it) }
+        }
+        val sb = StringBuilder()
+        fun flushText() {
+            if (sb.isNotEmpty()) {
+                elements.add(api.createTextElement(sb.toString()))
+                sb.setLength(0)
+            }
+        }
+        parts.forEach { p ->
+            when (p) {
+                is OutPart.Text -> sb.append(p.text)
+                is OutPart.Face -> {
+                    flushText()
+                    val el = KernelBridge.faceElement(p.index, p.name)
+                    if (el != null) {
+                        elements.add(el)
+                    } else {
+                        sb.append("[表情]")
+                    }
+                }
+                is OutPart.At -> {
+                    if (sb.isNotEmpty()) {
+                        if (!sb.last().isWhitespace()) sb.append(' ')
+                        flushText()
+                    } else if (elements.isNotEmpty()) {
+                        elements.add(api.createTextElement(" "))
+                    }
+                    val target = if (session.isGroup) BotContacts.atTarget(session.peerUin, p.name) else null
+                    if (target != null) {
+                        val atEl = KernelBridge.atElement(target.content, target.uid, target.atType)
+                        if (atEl != null) {
+                            elements.add(atEl)
+                            elements.add(api.createTextElement(" "))
+                        } else {
+                            sb.append(target.content)
+                        }
+                    } else {
+                        // 私聊或找不到该成员：退回普通文字，不要吞掉
+                        sb.append('@').append(p.name).append(' ')
+                    }
+                }
+                else -> {}
+            }
+        }
+        flushText()
+        if (elements.isEmpty()) return true
+
+        val latch = CountDownLatch(1)
+        var code = -1
+        var err = ""
+        KernelBridge.sendElements(chatType, session.peerUid, elements) { c, m ->
+            code = c
+            err = m
+            latch.countDown()
+        }
+        val done = try {
+            latch.await(20, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!done || code != 0) {
+            lastError = if (!done) "发送超时" else "发送失败($code)：${err.take(60)}"
+            Utils.log("bot: send failed done=$done code=$code err=$err")
+            return false
+        }
+        return true
+    }
+
+    private fun sendFav(chatType: Int, peerUid: String, part: OutPart.Fav): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        var err = ""
+        BotStickers.sendFavTo(chatType, peerUid, part.fav) { success, msg ->
+            ok = success
+            err = msg
+            latch.countDown()
+        }
+        val done = try {
+            latch.await(45, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!done || !ok) {
+            lastError = if (!done) "收藏表情发送超时" else "收藏表情发送失败：${err.take(60)}"
+            Utils.log("bot: fav send failed done=$done ok=$ok err=$err")
+            return false
+        }
+        return true
+    }
+
+    private fun sendSticker(chatType: Int, peerUid: String, part: OutPart.Sticker): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        var err = ""
+        BotStickers.sendTo(chatType, peerUid, part.sticker) { success, msg ->
+            ok = success
+            err = msg
+            latch.countDown()
+        }
+        val done = try {
+            latch.await(45, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!done || !ok) {
+            lastError = if (!done) "表情包发送超时" else "表情包发送失败：${err.take(60)}"
+            Utils.log("bot: sticker send failed done=$done ok=$ok err=$err")
+            return false
+        }
+        return true
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    // ── memory ──────────────────────────────────────────────────────────────────
+
+    private fun scheduleMemory(session: BotSession) {
+        if (!BotConfig.memoryEnabled.value) return
+        if (!MemoryCompressor.shouldCompress(session)) return
+        memoryWorker.execute {
+            if (!running || !BotConfig.enabled.value) return@execute
+            if (!MemoryCompressor.shouldCompress(session)) return@execute
+            MemoryCompressor.compress(session)
+        }
+    }
+
+    // ── status ──────────────────────────────────────────────────────────────────
+
+    fun statusText(): String {
+        if (!running) return if (BotConfig.enabled.value) "已启用，等待启动" else "未启用"
+        val parts = ArrayList<String>()
+        parts += BotConfig.model.value.ifBlank { "未填模型" }
+        parts += if (KernelBridge.isListening()) "内核已挂载" else "等待登录"
+        parts += "已回复 ${handled.get()}"
+        if (readAway.get() > 0) parts += "已读不回 ${readAway.get()}"
+        if (BotConfig.memoryEnabled.value) {
+            val mem = BotMemoryStore.totalCount()
+            parts += if (mem > 0) "记忆 $mem 条" else "记忆待整理"
+        }
+        if (BotConfig.stickerEnabled.value || BotConfig.favEmojiEnabled.value) parts += BotStickers.statusText()
+        if (BotConfig.keepShizuku.value) {
+            val sh = momoi.mod.qqpro.bot.keepalive.ShizukuKeepAlive.briefStatus()
+            if (sh.isNotEmpty()) parts += sh
+        }
+        if (lastError.isNotEmpty()) {
+            parts += lastError.take(80)
+        } else if (lastDecision.isNotEmpty()) {
+            parts += "最近：$lastDecision"
+        } else if (lastReply.isNotEmpty()) {
+            parts += "最近回复：${lastReply.take(30)}"
+        } else if (lastIncoming.isNotEmpty()) {
+            parts += "最近输入：${lastIncoming.take(30)}"
+        }
+        val memInfo = MemoryCompressor.lastInfo
+        if (memInfo.isNotEmpty()) parts += memInfo.take(40)
+        return parts.joinToString(" · ")
+    }
+
+    // ── prompt constants ────────────────────────────────────────────────────────
+
+    private const val CHAT_RULES = """【聊天方式】
+你在用 QQ 跟人聊天。每行会单独变成一条消息气泡：
+1. 平时可以一次发 1~3 条消息，每条单独一行；
+2. 要说的事情多就正常发长消息：长回复写成一整行即可，不用为了短而拆碎，也不用压缩字数，系统会自动分条发出；
+3. 不要空行、编号、标题、Markdown，不要写 *动作* 或（旁白），不要以「- 」开头；
+4. 不要写思考过程，不要写「发了」「就这」「压到两条」这类自言自语，只写要发出去的话；
+5. 说人话：句子可以不完整，可以有「啊、吧、吗、嗯、唉」，可以不打句号。"""
+
+    private const val NEW_MESSAGES_MARKER =
+        "【下面是本次新收到的消息】请只根据这些新消息判断是否要接话；上面的历史消息只作背景参考，" +
+            "即使旧消息里出现过你的名字、@、关键词或点名，也不代表现在在叫你，不要因为旧消息而回复。"
+
+    private const val INTERACTION_RULES = """【引用回复与 @】
+- 别人的消息前面有 [#编号]（如 [#123] 张三: 在吗）。想专门回应某一条消息时，在该行开头写 [回复:#编号]，例如：[回复:#123] 在的；不引用就不要写。
+- 在群里想 @ 某个人时写 [@名字]（名字要和聊天里出现的群名片或昵称一致），系统会变成真正的 @；也可以用 [@全体成员]，但少用。找不到的人不要 @。
+- 不要在正文里手打 @名字，私聊也不要 @ 人。"""
+
+    private const val GROUP_RULES = """【要不要回复】
+这是群聊，不是每句话都在跟你说话。由你自己判断要不要接：
+- 有人 @ 你、叫你、问你问题、聊到你关心的话题，可以接；
+- 别人之间正常的闲聊、已经说完的话题、你插不上嘴的，可以不回；
+- 不要每句都接，不要每句都反问「你呢」。
+不想说话的时候，整次只输出 [已读]（只输出这三个字，不要解释）。"""
+
+    /** 单条 QQ 消息允许的最大字数（发送端按此分片；QQ 对单条文本长度有限制）。 */
+    private const val TEXT_CHUNK = 1_200
+
+    private const val PRIVATE_RULES = """【要不要回复】
+对方私聊发来消息，通常要回。如果对方只是发个表情、「嗯」「哦」或者没什么可接的，
+可以只回一两个字、一个表情，或者干脆不回。真的不想回时，整次只输出 [已读]，不要解释。"""
+}

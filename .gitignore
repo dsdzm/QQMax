@@ -1,0 +1,29 @@
+*.iml
+.gradle
+.kotlin/
+/.idea/checkstyle-idea.xml
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+app/dist/mixin.apk
+app/dist/output-metadata.json
+app/decompiled/
+# QQPro investigation scratch (pulled device artifacts)
+work/
+
+# local RE tooling (Ghidra etc.) — do not commit
+/tools/
+
+# 发布签名密钥不随源码分发（保存在私有仓库 private-keys-backup/QQMax）
+app/mixin/testkey.pk8
+app/mixin/testkey.x509.pem
