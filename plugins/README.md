@@ -3,7 +3,11 @@
 QQ Max **不内置任何梗库数据**。梗库作为一个 JSON 插件文件单独下载、按需导入；
 不导入时聊天功能完全正常，只是模型不会触发 `[查梗:关键词]`。
 
-## 现成插件：`memewiki.meme.json`
+## 现成插件
+
+两个词库内容有重叠，**选一个导入即可**（同时导入会出现同名/相似词条）。
+
+### 1. `memewiki.meme.json`（推荐，体积小）
 
 由 [thawline/dsh-memewiki](https://github.com/thawline/dsh-memewiki) 的 8504 条网络梗转换而来：
 
@@ -12,6 +16,23 @@ QQ Max **不内置任何梗库数据**。梗库作为一个 JSON 插件文件单
 
 ```
 https://raw.githubusercontent.com/dsdzm/QQMax/main/plugins/memewiki.meme.json
+```
+
+### 2. `astrbot-memewiki.meme.json`（梗百科，释义更长）
+
+由 [rein1t/astrbot_plugin_memewiki](https://github.com/rein1t/astrbot_plugin_memewiki) 的
+`data/memes.db`（梗百科 8468 条）转换而来，含完整「含义 / 用法 / 出处 / 补充」：
+
+- 文件：`plugins/astrbot-memewiki.meme.json`（约 12.5 MB）
+- 压缩版：`plugins/astrbot-memewiki.meme.json.gz`（约 4.9 MB，推荐手动手表下载用）
+- 原始地址：
+
+```
+https://raw.githubusercontent.com/dsdzm/QQMax/main/plugins/astrbot-memewiki.meme.json
+```
+
+```
+https://raw.githubusercontent.com/dsdzm/QQMax/main/plugins/astrbot-memewiki.meme.json.gz
 ```
 
 ## 在手表上导入
