@@ -5,6 +5,8 @@ import com.tencent.qqnt.kernel.nativeinterface.MsgRecord
 import com.tencent.qqnt.msg.api.impl.MsgUtilApiImpl
 import momoi.mod.qqpro.enums.ChatType
 import momoi.mod.qqpro.util.Utils
+import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -74,6 +76,13 @@ object BotEngine : KernelBridge.Sink {
     private val groupPeers = ConcurrentHashMap<String, Boolean>()
     private val groupPolled = ConcurrentHashMap<String, Boolean>()
     private val pollCursor = AtomicInteger(0)
+    private var proactiveFuture: ScheduledFuture<*>? = null
+    @Volatile
+    private var lastProactiveAt = 0L
+    @Volatile
+    private var lastSummaryDate = ""
+    private val proactiveBusy = AtomicBoolean(false)
+    private val summaryBusy = AtomicBoolean(false)
 
     private val SAVE_TAG = Regex("""[\[【［]\s*(?:存|保存|收藏)\s*表情\s*[\]】］]""")
 
@@ -99,9 +108,11 @@ object BotEngine : KernelBridge.Sink {
         running = true
         lastError = ""
         startedAt.set(System.currentTimeMillis())
+        loadProactiveState()
         attachKernel()
         startTickers()
         refreshGroupCandidates()
+        if (BotConfig.bridgeEnabled.value) runCatching { BotBridgeServer.start() }
         if (BotConfig.stickerEnabled.value || BotConfig.favEmojiEnabled.value) {
             BotStickers.refreshAsync()
             BotStickers.ensureDescribedAsync()
@@ -114,6 +125,7 @@ object BotEngine : KernelBridge.Sink {
         running = false
         pending.clear()
         stopTickers()
+        runCatching { BotBridgeServer.stop() }
         runCatching { KernelBridge.stopListening() }
         Utils.log("bot: stopped")
     }
@@ -197,13 +209,19 @@ object BotEngine : KernelBridge.Sink {
                 runCatching { pollNextGroup() }.onFailure { Utils.log("bot: group poll failed: $it") }
             }
         }, 4, 2, TimeUnit.SECONDS)
+        // 主动给主人发消息 + 每日动态总结：每 30 秒检查一次到点没有。
+        proactiveFuture = scheduler.scheduleWithFixedDelay({
+            if (running) runCatching { proactiveTick() }.onFailure { Utils.log("bot: proactive tick failed: $it") }
+        }, 20, 30, TimeUnit.SECONDS)
     }
 
     private fun stopTickers() {
         runCatching { healthFuture?.cancel(false) }
         runCatching { pollFuture?.cancel(false) }
+        runCatching { proactiveFuture?.cancel(false) }
         healthFuture = null
         pollFuture = null
+        proactiveFuture = null
     }
 
     private fun refreshGroupCandidates() {
@@ -289,6 +307,8 @@ object BotEngine : KernelBridge.Sink {
             if (msg.msgId != 0L) rememberSent(msg.key, msg.msgId)
             return
         }
+        // 给 DSH 的消息流水总是记下（即使机器人过滤/开关关闭，DSH 仍可按需读取）
+        runCatching { BotBridgeStore.record(msg) }
         if (!running || !BotConfig.enabled.value) return
         if (!BotConfig.allowed(msg.groupId, msg.senderUin)) return
         if (msg.isGroup) {
@@ -432,7 +452,7 @@ object BotEngine : KernelBridge.Sink {
         // 最后一句话是给模型的「此刻提示」，不属于聊天记录，不写回会话
         messages += LlmClient.Turn("user", finalHint(session, now))
 
-        val reply = try {
+        var reply = try {
             LlmClient.chat(messages)
         } catch (e: LlmClient.LlmException) {
             lastError = e.message ?: "模型调用失败"
@@ -448,8 +468,39 @@ object BotEngine : KernelBridge.Sink {
             return
         }
 
+        // 工具循环：模型写 [工具:web_search ...] / [查梗:...] 时先取结果，再让它基于结果回复。
+        var toolRound = 0
+        while (toolRound < 3 && running && BotConfig.enabled.value) {
+            val calls = BotReply.extractToolCalls(reply)
+            if (calls.isEmpty()) break
+            val results = StringBuilder()
+            calls.take(3).forEach { call ->
+                val res = runToolCall(call.name, call.arg)
+                results.append("\n[").append(call.name).append("] ").append(res.take(5000)).append("\n")
+            }
+            messages += LlmClient.Turn("assistant", reply)
+            messages += LlmClient.Turn(
+                "user",
+                "【工具结果】" + results + "\n请根据以上结果正常回复对方；不要再输出工具标记（除非确实还需要再查一项）。",
+            )
+            reply = try {
+                LlmClient.chat(messages)
+            } catch (e: LlmClient.LlmException) {
+                lastError = e.message ?: "模型调用失败"
+                Utils.log("bot: chat(tool) failed: ${e.message}")
+                abandonPending(session, snapshotEndId)
+                return
+            } catch (t: Throwable) {
+                lastError = "模型调用异常：${t.message ?: t.javaClass.simpleName}"
+                Utils.log("bot: chat(tool) crashed: $t")
+                abandonPending(session, snapshotEndId)
+                return
+            }
+            toolRound++
+        }
+
         // [存表情]：把最近消息里的图片/表情存进收藏库，标记本身不发给对方
-        var body = reply
+        var body = BotReply.stripToolCalls(reply)
         if (SAVE_TAG.containsMatchIn(body)) {
             val refs = BotSessionStore.recentPics(session, 6)
             refs.take(3).forEach { BotStickers.saveIncomingAsync(it) }
@@ -522,6 +573,207 @@ object BotEngine : KernelBridge.Sink {
         scheduleMemory(session)
     }
 
+    /** 执行模型要求的工具调用：梗库在本地查，其余转发给 DSH 的本机工具服务。 */
+    private fun runToolCall(name: String, arg: String): String {
+        val n = name.lowercase()
+        if (n == "meme_search" || n == "meme" || n == "chageng") {
+            if (!BotConfig.memesEnabled.value) return "梗库未启用"
+            if (!BotMemes.isAvailable()) return "梗库插件未导入"
+            return BotMemes.search(arg, 4)
+        }
+        if (!BotConfig.toolsEnabled.value) return "外部工具未启用"
+        return DshBridge.callTool(name, arg)
+    }
+
+    // ── proactive messages / daily summary ────────────────────────────────────
+
+    private fun proactiveStateFile(): File =
+        File(Utils.application.filesDir, "qqmax_bot/proactive_state.json").apply { parentFile?.mkdirs() }
+
+    private fun loadProactiveState() {
+        runCatching {
+            val f = proactiveStateFile()
+            if (!f.isFile) return@runCatching
+            val o = JSONObject(f.readText())
+            lastProactiveAt = o.optLong("lastProactiveAt", 0L)
+            lastSummaryDate = o.optString("lastSummaryDate", "")
+        }.onFailure { Utils.log("bot: proactive state load failed: $it") }
+    }
+
+    private fun saveProactiveState() {
+        runCatching {
+            JSONObject().apply {
+                put("lastProactiveAt", lastProactiveAt)
+                put("lastSummaryDate", lastSummaryDate)
+            }.toString().let { proactiveStateFile().writeText(it) }
+        }.onFailure { Utils.log("bot: proactive state save failed: $it") }
+    }
+
+    private fun ownerSession(ownerUin: Long): BotSession? {
+        if (ownerUin <= 0L) return null
+        var uid = KernelBridge.uidOf(ownerUin)
+        if (uid.isBlank()) uid = BotSessionStore.peerUidFor(false, ownerUin).orEmpty()
+        if (uid.isBlank()) return null
+        return BotSessionStore.get(
+            key = "p:$uid",
+            isGroup = false,
+            peerUid = uid,
+            peerUin = ownerUin,
+            title = "主人",
+        )
+    }
+
+    private fun proactiveTick() {
+        if (!running || !BotConfig.enabled.value) return
+        val owner = BotConfig.ownerUin.value.trim().toLongOrNull() ?: return
+        if (owner <= 0L) return
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply { timeInMillis = now }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date(now))
+
+        if (BotConfig.dailySummaryEnabled.value) {
+            val targetHour = BotConfig.dailySummaryHour.value.coerceIn(0, 23)
+            if (hour >= targetHour && lastSummaryDate != today && summaryBusy.compareAndSet(false, true)) {
+                worker.execute {
+                    try {
+                        if (running && BotConfig.enabled.value) {
+                            sendDailySummary(owner, now)
+                        } else {
+                            return@execute
+                        }
+                    } catch (t: Throwable) {
+                        Utils.log("bot: daily summary failed: $t")
+                    } finally {
+                        lastSummaryDate = today
+                        saveProactiveState()
+                        summaryBusy.set(false)
+                    }
+                }
+                return
+            }
+        }
+
+        if (!BotConfig.proactiveEnabled.value) return
+        val intervalMs = BotConfig.proactiveIntervalMin.value.coerceIn(30, 1440) * 60_000L
+        val last = if (lastProactiveAt == 0L) startedAt.get() else lastProactiveAt
+        if (hour !in 7..23 || now - last < intervalMs) return
+        if (!proactiveBusy.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                if (running && BotConfig.enabled.value) sendProactive(owner, now)
+            } catch (t: Throwable) {
+                Utils.log("bot: proactive failed: $t")
+            } finally {
+                lastProactiveAt = System.currentTimeMillis()
+                saveProactiveState()
+                proactiveBusy.set(false)
+            }
+        }
+    }
+
+    private fun startOfToday(now: Long): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+
+    private fun sendDailySummary(ownerUin: Long, now: Long) {
+        val session = ownerSession(ownerUin) ?: run {
+            lastError = "每日总结失败：解析不到主人($ownerUin)的账号"
+            return
+        }
+        val digest = BotSessionStore.dailyDigest(startOfToday(now), now, 5_000)
+        val sys = "你是一个帮主人整理今天聊天动态的 QQ 助手。请根据聊天记录写一份简短的今日动态总结：" +
+            "列出今天聊过的主要话题、群里的趣事、需要记住的事或情绪要点，180~350 字，" +
+            "用自然口语分行写，不要 Markdown 标题、星号、编号列表。"
+        val userMsg = if (digest.isBlank()) {
+            "今天没有任何聊天记录。写一句简短温和的今日总结，告诉主人今天很安静。"
+        } else {
+            "今天的聊天记录：\n$digest"
+        }
+        val reply = try {
+            LlmClient.chat(listOf(LlmClient.Turn("system", sys), LlmClient.Turn("user", userMsg)))
+        } catch (t: Throwable) {
+            Utils.log("bot: summary model failed: $t")
+            // 模型失败时退回本地摘要，至少把今天的事发给主人
+            if (digest.isBlank()) return
+            "今天聊到的内容：\n" + digest.lines().take(8).joinToString("\n") { it.take(70) }
+        }
+        val body = "【今日动态总结】\n" + BotReply.stripToolCalls(BotReply.stripThinking(reply)).trim()
+        if (body.length <= 8) return
+        val ok = sendOutBubbles(session, body, maxBubbles = 4, maxChars = 2500)
+        if (!ok) lastError = "每日总结发送失败"
+    }
+
+    private fun sendProactive(ownerUin: Long, now: Long) {
+        val session = ownerSession(ownerUin) ?: run {
+            lastError = "主动消息失败：解析不到主人($ownerUin)的账号"
+            return
+        }
+        // 刚聊过就别插话，下一次间隔再说
+        if (session.lastReplyAt > 0 && now - session.lastReplyAt < 10 * 60_000L) return
+
+        val messages = ArrayList<LlmClient.Turn>()
+        messages += LlmClient.Turn("system", buildSystemPrompt(session, now))
+        val history = BotSessionStore.snapshot(session, 10)
+        history.forEach { t ->
+            val role = if (t.role == "assistant") "assistant" else "user"
+            val content = if (role == "user" && t.msgId != 0L) "[#${t.msgId}] ${t.text}" else t.text
+            messages += LlmClient.Turn(role, content)
+        }
+        val hint = "（系统提示，主人看不到这条）现在是 ${timeText(now)}。你想主动给主人发一条 QQ 消息：" +
+            "可以关心主人现在在做什么、分享你刚想到的一件事或刚刷到的梗，或接上次的话题。" +
+            "自然、口语、1~3 句，不要发「在吗」这种空话；可以配 [表情:随机] 或合适的表情。直接输出要发的内容。"
+        messages += LlmClient.Turn("user", hint)
+
+        val reply = try {
+            LlmClient.chat(messages)
+        } catch (t: Throwable) {
+            lastError = "主动消息模型失败：${t.message ?: t.javaClass.simpleName}"
+            Utils.log("bot: proactive chat failed: $t")
+            return
+        }
+        val body = BotReply.stripToolCalls(BotReply.stripThinking(reply)).trim()
+        if (body.isEmpty() || BotReply.isSilent(body)) return
+        if (!sendOutBubbles(session, body, maxBubbles = 3, maxChars = 1500)) {
+            lastError = "主动消息发送失败"
+        } else {
+            lastDecision = "主动给主人发了消息"
+        }
+    }
+
+    private fun sendOutBubbles(
+        session: BotSession,
+        body: String,
+        maxBubbles: Int,
+        maxChars: Int,
+    ): Boolean {
+        val bubbles = BotReply.parse(body, maxBubbles, maxChars)
+        if (bubbles.isEmpty()) return false
+        var sentAny = false
+        for ((i, bubble) in bubbles.withIndex()) {
+            if (i > 0) sleepQuietly(320L + Random.nextLong(480L))
+            if (!running || !BotConfig.enabled.value) break
+            if (sendBubble(session, bubble)) sentAny = true else break
+        }
+        if (sentAny) {
+            val outText = BotReply.historyText(bubbles)
+            BotSessionStore.append(session, "assistant", outText, System.currentTimeMillis())
+            session.lastReplyAt = System.currentTimeMillis()
+            session.lastDecisionAt = System.currentTimeMillis()
+            BotSessionStore.save(session)
+            val out0 = outText.replace('\n', ' ').take(60)
+            lastReply = out0
+        }
+        return sentAny
+    }
+
     private fun abandonPending(session: BotSession, upToId: Long) {
         session.handledUpToId = maxOf(session.handledUpToId, upToId)
         session.lastDecisionAt = System.currentTimeMillis()
@@ -543,6 +795,9 @@ object BotEngine : KernelBridge.Sink {
 
         val emoji = emojiRules()
         if (emoji.isNotEmpty()) append(emoji).append("\n\n")
+
+        val tools = toolRules()
+        if (tools.isNotEmpty()) append(tools).append("\n\n")
 
         if (BotConfig.memoryEnabled.value) {
             val entries = BotMemoryStore.entries(session.key)
@@ -568,8 +823,9 @@ object BotEngine : KernelBridge.Sink {
         val allowFav = BotConfig.favEmojiEnabled.value
         if (!allowEmoji && !allowSticker && !allowFav) return ""
         append("【表情】\n可以在消息里穿插表情，格式就写 [表情:编号或名字]，系统会自动变成表情发出去。\n")
-        append("表情是聊天的一部分，鼓励主动用：气氛合适、想表达情绪/开玩笑/回应表情时，就主动加一个 [表情:编号] 或 [表情:随机]，不用等对方要求；也可以单独发一行 [表情:编号]。\n")
-        append("一条消息最多一个表情，不用每条都塞，但可以经常用（大约每两三条回复配一个贴切的）。\n")
+        append("表情是聊天的一部分，必须主动用：气氛合适、想表达情绪/开玩笑/回应表情/损人/装傻时，直接加一个 [表情:编号] 或 [表情:随机]，不用等对方要求；也可以单独发一行 [表情:编号]。\n")
+        append("每次回复尽量带至少一个表情（大约每两三条至少一个贴切的）；实在拿不准选哪个就写 [表情:随机]，系统会随机发一张收藏表情或系统表情，不要只发纯文字。\n")
+        append("也可以直接写 [发表情] 让系统随机发一张；写 Unicode 表情（😂👍😭）也会自动变成 QQ 表情。\n")
         append("别人发来的表情包会自动存进你的收藏表情库，等下面的概括出现后也能用 [表情:f编号] 发出来；对方让你「存表情」时，在回复里写 [存表情]，系统会保存这次会话里最近的图片/表情且不会把这个标记发出去。\n")
         if (allowEmoji) {
             append("可用系统表情：").append(BotStickers.promptFaceNames()).append("。\n")
@@ -583,6 +839,23 @@ object BotEngine : KernelBridge.Sink {
             } else {
                 append("也可以写 [表情:随机] 随机发一张表情或表情包。\n")
             }
+        }
+    }
+
+    private fun toolRules(): String = buildString {
+        val memes = BotConfig.memesEnabled.value && BotMemes.isAvailable()
+        val tools = BotConfig.toolsEnabled.value
+        if (!memes && !tools) return ""
+        append("【查梗与外部工具】\n")
+        if (memes) {
+            append("你有一个网络梗库（用户导入的梗库插件）。想确认某个梗/网络流行语/抽象话是什么意思、怎么用，写 [查梗:关键词]；系统会把释义回给你，你再自然回复（不要原样背百科）。\n")
+        }
+        if (tools) {
+            append("需要实时信息、联网搜索、刷 B 站看视频/评论/动态时，单独输出一行 [工具:名称 参数]，系统会调用 DSH 并把结果交给你，拿到结果后你再正常回复；这行标记不会发给对方。可用工具：\n")
+            append("- [工具:web_search 关键词] 联网搜索（也可简写 [搜索:关键词]）\n")
+            append("- [工具:bili_search 关键词] 搜 B 站视频；[工具:bili_video BV号] 看视频信息；[工具:bili_subtitle BV号] 取字幕正文；[工具:bili_comments BV号] 看评论；[工具:bili_inbox] 看消息（也可简写 [B站:关键词]）\n")
+            append("- [工具:http_fetch URL] 抓网页正文\n")
+            append("如果调用失败或 DSH 没连上，就如实说查不到，别编造结果。\n")
         }
     }
 
@@ -628,10 +901,13 @@ object BotEngine : KernelBridge.Sink {
         bubble.parts.forEach {
             if (it is OutPart.Sticker || it is OutPart.Fav) media.add(it) else textParts.add(it)
         }
-        val replyTo = bubble.replyTo
-        val replySenderUid = if (replyTo != 0L) BotSessionStore.senderUidOf(session, replyTo) else ""
+        // 校验引用目标确实在当前会话里，避免模型幻觉出编号导致整条引用异常。
+        val replyTurn = if (bubble.replyTo != 0L) BotSessionStore.findTurn(session, bubble.replyTo) else null
+        val replyTo = replyTurn?.msgId ?: 0L
+        val replySenderUid = replyTurn?.senderUid.orEmpty()
+        val replySourceText = replyTurn?.text.orEmpty()
         if (textParts.isNotEmpty()) {
-            if (!sendTextAndFaces(chatType, session, textParts, replyTo, replySenderUid)) return false
+            if (!sendTextAndFaces(chatType, session, textParts, replyTo, replySenderUid, replySourceText)) return false
             if (media.isNotEmpty()) sleepQuietly(300L)
         }
         media.forEachIndexed { idx, m ->
@@ -656,12 +932,19 @@ object BotEngine : KernelBridge.Sink {
         parts: List<OutPart>,
         replyTo: Long = 0L,
         replySenderUid: String = "",
+        replySourceText: String = "",
     ): Boolean {
         val chunks = chunkParts(parts)
         if (chunks.isEmpty()) return true
         for ((i, chunk) in chunks.withIndex()) {
             if (i > 0) sleepQuietly(250L)
-            if (!sendPartsOnce(chatType, session, chunk, if (i == 0) replyTo else 0L, replySenderUid)) return false
+            if (!sendPartsOnce(
+                    chatType, session, chunk,
+                    if (i == 0) replyTo else 0L,
+                    replySenderUid,
+                    if (i == 0) replySourceText else "",
+                )
+            ) return false
         }
         return true
     }
@@ -727,11 +1010,12 @@ object BotEngine : KernelBridge.Sink {
         parts: List<OutPart>,
         replyTo: Long,
         replySenderUid: String,
+        replySourceText: String = "",
     ): Boolean {
         val api = MsgUtilApiImpl.instance
         val elements = ArrayList<MsgElement>()
         if (replyTo != 0L) {
-            KernelBridge.replyElement(replyTo, replySenderUid)?.let { elements.add(it) }
+            KernelBridge.replyElement(replyTo, replySenderUid, replySourceText)?.let { elements.add(it) }
         }
         val sb = StringBuilder()
         fun flushText() {
@@ -877,6 +1161,7 @@ object BotEngine : KernelBridge.Sink {
             parts += if (mem > 0) "记忆 $mem 条" else "记忆待整理"
         }
         if (BotConfig.stickerEnabled.value || BotConfig.favEmojiEnabled.value) parts += BotStickers.statusText()
+        if (BotConfig.memesEnabled.value) parts += BotMemes.statusText()
         if (BotConfig.keepShizuku.value) {
             val sh = momoi.mod.qqpro.bot.keepalive.ShizukuKeepAlive.briefStatus()
             if (sh.isNotEmpty()) parts += sh

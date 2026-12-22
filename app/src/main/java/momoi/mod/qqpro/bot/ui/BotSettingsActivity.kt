@@ -20,6 +20,7 @@ import androidx.core.widget.doAfterTextChanged
 import momoi.mod.qqpro.Pref
 import momoi.mod.qqpro.bot.BotConfig
 import momoi.mod.qqpro.bot.BotEngine
+import momoi.mod.qqpro.bot.BotMemes
 import momoi.mod.qqpro.bot.BotMemoryStore
 import momoi.mod.qqpro.bot.BotSessionStore
 import momoi.mod.qqpro.bot.BotStickers
@@ -177,6 +178,23 @@ class BotSettingsActivity : Activity() {
             gap(),
         )
         column.addView(refreshStickersButton(), gap())
+
+        column.addView(sectionTitle("主动 · 梗库插件 · DSH", "主动找主人聊天、每日动态总结、按需导入 JSON 梗库插件，以及通过 DSH 搜索/刷 B 站"))
+        column.addView(textRow("主人 QQ 号", "主动消息与每日总结的接收者（必填才能主动发）", BotConfig.ownerUin), gap())
+        column.addView(switchRow("主动给主人发消息", "隔一段时间主动关心/分享；聊过天时不会插话", BotConfig.proactiveEnabled), gap())
+        column.addView(numberRow("主动间隔（分钟）", "默认 180，最小 30", BotConfig.proactiveIntervalMin), gap())
+        column.addView(switchRow("每日动态总结", "每天定时总结今天的聊天动态发给主人", BotConfig.dailySummaryEnabled), gap())
+        column.addView(numberRow("每日总结时间（0-23 点）", "默认 22，即晚上 10 点后发", BotConfig.dailySummaryHour), gap())
+        column.addView(
+            switchRow("网络梗库（JSON 插件）", "不内置；导入梗库 JSON 插件后模型可写 [查梗:关键词] 查询", BotConfig.memesEnabled),
+            gap(),
+        )
+        column.addView(memeImportButton(), gap())
+        column.addView(memeUrlButton(), gap())
+        column.addView(memeStatusButton(), gap())
+        column.addView(switchRow("调用 DSH 工具", "联网搜索、刷 B 站等；DSH 需安装并运行（自动尝试拉起）", BotConfig.toolsEnabled), gap())
+        column.addView(switchRow("QQMax 本机桥", "在 127.0.0.1 开 HTTP 接口让 DSH 连 QQMax 收发消息", BotConfig.bridgeEnabled), gap())
+        column.addView(numberRow("桥接端口", "默认 18811，只监听本机回环", BotConfig.bridgePort), gap())
 
         column.addView(sectionTitle("安全", "白名单为空表示全部放行；黑名单优先"))
         column.addView(listPickerButton(), gap())
@@ -407,6 +425,104 @@ class BotSettingsActivity : Activity() {
             }
         }
 
+    private fun memeImportButton(): ExpressiveEdgeButton =
+        ExpressiveEdgeButton(this).apply {
+            tonal()
+            label("导入梗库 JSON 插件")
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(
+                        Intent.EXTRA_MIME_TYPES,
+                        arrayOf(
+                            "application/json", "application/gzip", "application/x-gzip",
+                            "text/plain", "application/octet-stream",
+                        ),
+                    )
+                }
+                runCatching { startActivityForResult(intent, REQ_IMPORT_MEME) }
+                    .onFailure {
+                        Utils.toast(
+                            this@BotSettingsActivity,
+                            "没有可用的文件选择器，可改用「从 URL 安装」：${it.message}",
+                            longDuration = true,
+                        )
+                    }
+            }
+        }
+
+    private fun memeUrlButton(): ExpressiveEdgeButton =
+        ExpressiveEdgeButton(this).apply {
+            tonal()
+            label("从 URL 安装梗库插件")
+            setOnClickListener { showMemeUrlDialog() }
+        }
+
+    private fun showMemeUrlDialog() {
+        val input = EditText(this).apply {
+            setText(BotMemes.DEFAULT_PLUGIN_URL)
+            setTextColor(M3.onSurface)
+            setHintTextColor(M3.hint)
+            textSize = 12f
+            setSingleLine(false)
+            maxLines = 4
+            setSelection(text.length)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(22.dp, 8.dp, 22.dp, 0)
+            addView(input, LinearLayout.LayoutParams(FILL, WRAP))
+        }
+        runCatching {
+            AlertDialog.Builder(this)
+                .setTitle("从 URL 安装梗库插件")
+                .setView(box)
+                .setPositiveButton("下载并导入") { _, _ ->
+                    val url = input.text.toString().trim()
+                    Utils.toast(this@BotSettingsActivity, "正在下载梗库插件…")
+                    Thread {
+                        val res = BotMemes.importFromUrl(url)
+                        runOnUiThread {
+                            Utils.toast(this@BotSettingsActivity, res.message, longDuration = true)
+                            refreshStatus()
+                        }
+                    }.apply {
+                        isDaemon = true
+                        name = "bot-meme-url"
+                    }.start()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }.onFailure { Utils.toast(this, "无法弹出输入框：${it.message}") }
+    }
+
+    private fun memeStatusButton(): ExpressiveEdgeButton =
+        ExpressiveEdgeButton(this).apply {
+            tonal()
+            label("梗库插件状态 / 清空")
+            setOnClickListener {
+                val msg = BotMemes.detailText()
+                val builder = AlertDialog.Builder(this@BotSettingsActivity)
+                    .setTitle("梗库插件")
+                    .setMessage(msg)
+                    .setNegativeButton("关闭", null)
+                if (BotMemes.pluginsInfo().isNotEmpty()) {
+                    builder.setPositiveButton("清空插件") { _, _ ->
+                        Thread {
+                            BotMemes.clearPlugins()
+                            runOnUiThread {
+                                Utils.toast(this@BotSettingsActivity, "已清空梗库插件")
+                                refreshStatus()
+                            }
+                        }.apply { isDaemon = true }.start()
+                    }
+                }
+                runCatching { builder.show() }
+                    .onFailure { Utils.toast(this@BotSettingsActivity, "无法显示状态：${it.message}") }
+            }
+        }
+
     private fun actions(): View = ExpressiveSplitButton(this)
         .primary("保存并重启") {
             BotKeepAlive.refresh(this)
@@ -539,5 +655,27 @@ class BotSettingsActivity : Activity() {
         runCatching {
             startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }.onFailure { Utils.toast(this, "无法打开电池优化设置") }
+    }
+
+    @Deprecated("Activity 原生回调，用于 SAF 文件选择")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_IMPORT_MEME || resultCode != Activity.RESULT_OK) return
+        val uri = data?.data ?: return
+        Utils.toast(this, "正在导入梗库插件…")
+        Thread {
+            val res = BotMemes.importFromUri(uri)
+            runOnUiThread {
+                Utils.toast(this@BotSettingsActivity, res.message, longDuration = true)
+                refreshStatus()
+            }
+        }.apply {
+            isDaemon = true
+            name = "bot-meme-import"
+        }.start()
+    }
+
+    private companion object {
+        const val REQ_IMPORT_MEME = 4311
     }
 }

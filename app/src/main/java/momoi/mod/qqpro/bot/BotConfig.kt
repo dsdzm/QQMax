@@ -97,6 +97,24 @@ object BotConfig {
     val keepNetworkWatch = BooleanPref("bot_keep_network", true)
     /** 通过 Shizuku（ADB/root 服务）加白名单、放后台，并用 shell 守护循环在 QQ 被杀后拉起。 */
     val keepShizuku = BooleanPref("bot_keep_shizuku", true)
+
+    // ── proactive / daily / bridge / memes ─────────────────────────────────────
+    /** 主人的 QQ 号：主动消息和每日总结都发给这个号（私聊）。 */
+    val ownerUin = StringPref("bot_owner_uin", "")
+    /** 允许机器人主动给主人发消息（关心 / 分享）。 */
+    val proactiveEnabled = BooleanPref("bot_proactive_enabled", true)
+    /** 主动消息最小间隔（分钟），默认 180。 */
+    val proactiveIntervalMin = IntPref("bot_proactive_interval_min", 180)
+    /** 每天定时给主人发一份今日聊天动态总结。 */
+    val dailySummaryEnabled = BooleanPref("bot_daily_summary_enabled", true)
+    val dailySummaryHour = IntPref("bot_daily_summary_hour", 22)
+    /** [查梗] / 梗库能力（dsh-memewiki）。 */
+    val memesEnabled = BooleanPref("bot_memes_enabled", true)
+    /** 允许机器人调用 DSH 的工具（联网搜索 / 刷 B 站等）。 */
+    val toolsEnabled = BooleanPref("bot_tools_enabled", true)
+    /** 本机回环 HTTP 桥（给 DSH 连 QQ Max 用）。 */
+    val bridgeEnabled = BooleanPref("bot_bridge_enabled", true)
+    val bridgePort = IntPref("bot_bridge_port", 18811)
     val watchdogIntervalMs = IntPref("bot_watchdog_ms", 300_000)
 
     // ── helpers ─────────────────────────────────────────────────────────────────
@@ -114,6 +132,8 @@ object BotConfig {
         allowGroups, allowUsers, blockGroups, blockUsers,
         keepForeground, keepWakeLock, keepWatchdog, keepGuardian, keepBoot, keepNetworkWatch,
         keepShizuku, watchdogIntervalMs,
+        ownerUin, proactiveEnabled, proactiveIntervalMin, dailySummaryEnabled, dailySummaryHour,
+        memesEnabled, toolsEnabled, bridgeEnabled, bridgePort,
     )
 
     /** 把 [id] 加入或移出某个逗号分隔的号码名单，返回是否发生变化。 */

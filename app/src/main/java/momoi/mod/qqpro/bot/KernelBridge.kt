@@ -375,12 +375,15 @@ object KernelBridge {
         api.createFaceElement(index, 1, "/$name")
     }.getOrNull()
 
-    /** Build a reply (quote) element for a message id; optionally fill the original sender uid. */
-    fun replyElement(msgId: Long, senderUid: String = ""): MsgElement? = runCatching {
-        val el = MsgUtilApiImpl.instance.createReplyElement(msgId)
-        val su = senderUid.toLongOrNull() ?: 0L
-        if (su != 0L) el.replyElement?.let { it.senderUid = su }
-        el
+    /** Build a reply (quote) element for a message id; optionally fill the original sender uid / source text. */
+    fun replyElement(msgId: Long, senderUid: String = "", sourceText: String = ""): MsgElement? = runCatching {
+        val api = MsgUtilApiImpl.instance
+        if (senderUid.isNotBlank() || sourceText.isNotBlank()) {
+            // ReplyElement 的 senderUid 是数字 QQ uid，真正给 UI 显示的是 senderUidStr（字符串 uid）。
+            api.createReplyElement(msgId, senderUid, sourceText.take(120))
+        } else {
+            api.createReplyElement(msgId)
+        }
     }.getOrNull()
 
     /** Build an @-mention element (atType 1 = everyone, 2 = member). */

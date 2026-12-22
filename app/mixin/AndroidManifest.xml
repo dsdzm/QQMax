@@ -48,6 +48,12 @@
     <!-- Shizuku 保活：Shizuku manager 通过带此权限的 provider 把服务 binder 交给本应用。 -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
+    <!-- 机器人调用 DSH 工具（联网搜索/刷 B 站）与本地回环桥需要网络；Android 11+ 需要声明可见性 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="com.dshwatch" />
+    </queries>
+
     <application>
         <!-- Shizuku API provider（rikka.shizuku.ShizukuProvider 要求 multiprocess=false、exported=true） -->
         <provider

@@ -50,14 +50,65 @@ object BotReply {
     )
     private val THINK_LINE = Regex("""(?im)^[ \t]*(?:思考|心里想|内心|心理活动)\s*[:：].*$""")
 
-    /** `[回复:#123]` / `[reply:123]`：引用某条编号消息 */
-    private val REPLY_TAG = Regex("""\[\s*(?:回复|reply)\s*[:：]?\s*#?\s*(\d{1,19})\s*]""", RegexOption.IGNORE_CASE)
+    /** `[回复:#123]` / `[reply:123]`：引用某条编号消息（容忍模型漏括号、换行、全角等写法）。 */
+    private val REPLY_TAG = Regex(
+        """[\[【［(（]\s*(?:回\s*复|reply)\s*[:：]?\s*#?\s*(\d{1,20})\s*[\]】］)）]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val REPLY_LOOSE = Regex(
+        """(?m)^[ \t]*(?:回\s*复|reply)\s*[:：]\s*#?\s*(\d{1,20})\s*[\]】］)）]?""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val REPLY_EMPTY = Regex(
+        """[\[【［(（]\s*(?:回\s*复|reply)\s*[\]】］)）]""",
+        RegexOption.IGNORE_CASE,
+    )
+    /** 模型偶尔会把「回」和「复」拆成两行发出来。 */
+    private val REPLY_BROKEN_LINE = Regex("""回\s*\n\s*复\s*(?=[:：])""")
 
     /** `[@名字]`、`[表情:微笑]`、`[表情包:猫猫]`、`【表情：m3】`、`[face:微笑]` */
     private val TOKEN = Regex(
         """[\[【［]\s*(?:@\s*([^\]】］\n]{1,40})|(?:收藏表情包|收藏表情|表情包|表情|face|emoji|sticker)\s*(?:[:：]\s*|\s+)([^\]】］\n]{1,60}))[\]】］]""",
         RegexOption.IGNORE_CASE,
     )
+
+    data class ToolCall(val name: String, val arg: String, val raw: String)
+
+    private val BARE_EMOJI = Regex("""[\[【［]\s*(?:发表情|表情包|表情)\s*[\]】］]""")
+    private val TOOL_TAG = Regex(
+        """[\[【［]\s*(?:工具|tool|调用)\s*[:：]\s*([A-Za-z_][A-Za-z0-9_]*)\s*([^\]】］]*?)\s*[\]】］]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHORTCUT_TAGS: List<Pair<Regex, String>> = listOf(
+        Regex("""[\[【［]\s*(?:查梗|查一下梗|梗)\s*[:：]\s*([^\]】］\n]{1,60})[\]】］]""") to "meme_search",
+        Regex("""[\[【［]\s*(?:B站|b站|刷B站|哔哩哔哩)\s*[:：]\s*([^\]】］\n]{1,80})[\]】］]""") to "bili_search",
+        Regex("""[\[【［]\s*(?:搜索|搜一下|搜)\s*[:：]\s*([^\]】］\n]{1,120})[\]】］]""") to "web_search",
+    )
+
+    /** 从模型输出里提取 [工具:名称 参数] / [搜索:...] / [B站:...] / [查梗:...]。 */
+    fun extractToolCalls(raw: String): List<ToolCall> {
+        val body = stripThinking(raw)
+        val out = ArrayList<ToolCall>()
+        TOOL_TAG.findAll(body).forEach { m ->
+            val name = m.groupValues[1].trim()
+            val arg = m.groupValues[2].trim()
+            if (name.isNotEmpty()) out.add(ToolCall(name, arg, m.value))
+        }
+        SHORTCUT_TAGS.forEach { (regex, name) ->
+            regex.findAll(body).forEach { m ->
+                val arg = m.groupValues[1].trim()
+                if (arg.isNotEmpty()) out.add(ToolCall(name, arg, m.value))
+            }
+        }
+        return out.distinctBy { it.raw }
+    }
+
+    /** 去掉所有工具/查梗标记，避免被当普通文字发给对方。 */
+    fun stripToolCalls(text: String): String {
+        var out = TOOL_TAG.replace(text, "")
+        SHORTCUT_TAGS.forEach { (regex, _) -> out = regex.replace(out, "") }
+        return out.trim()
+    }
 
     fun stripThinking(text: String): String =
         text.replace(THINK_BLOCK, "")
@@ -85,8 +136,18 @@ object BotReply {
      * @param maxChars 全部回复总字数上限
      */
     fun parse(raw: String, maxBubbles: Int, maxChars: Int): List<Bubble> {
-        val body = stripThinking(raw)
+        var body = REPLY_BROKEN_LINE.replace(stripThinking(raw), "回复")
         if (body.isBlank() || isSilent(body)) return emptyList()
+
+        // 引用回复标记在整段开头/行首解析后从正文里剥掉，绝不能把 [回复:#xxx] 原样发到聊天里。
+        var replyTo = 0L
+        for (r in listOf(REPLY_TAG, REPLY_LOOSE)) {
+            r.find(body)?.let { m ->
+                if (replyTo == 0L) replyTo = m.groupValues[1].toLongOrNull() ?: 0L
+            }
+            body = r.replace(body, "")
+        }
+        body = REPLY_EMPTY.replace(body, "")
 
         val lines = ArrayList<String>()
         body.replace("\r\n", "\n").replace('\r', '\n').split('\n').forEach { rawLine ->
@@ -101,6 +162,10 @@ object BotReply {
             if (!bubble.isEmpty()) bubbles.add(bubble)
         }
         if (bubbles.isEmpty()) return emptyList()
+        if (replyTo != 0L) {
+            val idx = bubbles.indexOfFirst { !it.isEmpty() }
+            if (idx >= 0) bubbles[idx] = bubbles[idx].copy(replyTo = replyTo)
+        }
 
         val limit = maxBubbles.coerceIn(1, 8)
         val merged = if (bubbles.size <= limit) bubbles else mergeTail(bubbles, limit)
@@ -169,16 +234,64 @@ object BotReply {
         return head
     }
 
+    /** 常见 Unicode 表情 → QQ 系统表情名（模型即使忘了写标记也能发成 QQ 表情）。 */
+    private val UNICODE_FACE = mapOf(
+        "😀" to "呲牙", "😁" to "呲牙", "😄" to "呲牙", "😃" to "呲牙", "😆" to "憨笑",
+        "😂" to "偷笑", "🤣" to "偷笑", "😊" to "害羞", "😍" to "色", "😘" to "亲亲",
+        "😭" to "大哭", "😢" to "流泪", "😡" to "发怒", "😠" to "发怒", "👍" to "强",
+        "👎" to "弱", "❤" to "爱心", "💔" to "心碎", "🎉" to "胜利", "🙏" to "抱拳",
+        "🤔" to "疑问", "😅" to "擦汗", "😓" to "擦汗", "😴" to "睡", "🥺" to "委屈",
+        "😳" to "惊恐", "😏" to "白眼", "😒" to "白眼", "🤗" to "拥抱", "🌹" to "玫瑰",
+        "☕" to "咖啡", "🍺" to "啤酒", "🍉" to "西瓜", "💩" to "便便", "🤡" to "坏笑",
+        "👌" to "OK", "✌" to "胜利", "🙃" to "微笑", "😋" to "调皮", "😜" to "调皮",
+        "😎" to "酷", "😱" to "惊恐", "😰" to "擦汗", "😤" to "得意", "😐" to "发呆",
+        "🙄" to "白眼", "🥰" to "害羞", "😚" to "亲亲", "💪" to "奋斗", "👏" to "鼓掌",
+        "🎂" to "蛋糕", "🎁" to "礼物", "☀" to "太阳", "🌙" to "月亮", "⚡" to "闪电",
+        "💣" to "炸弹", "⚽" to "足球", "💤" to "睡", "❓" to "疑问", "❗" to "激动",
+    )
+
+    private fun expandEmoji(text: String, allowEmoji: Boolean): List<OutPart> {
+        if (!allowEmoji) return listOf(OutPart.Text(text))
+        val out = ArrayList<OutPart>()
+        val sb = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val n = Character.charCount(cp)
+            if (cp == 0xFE0F || cp == 0x200D) {
+                i += n
+                continue
+            }
+            val ch = String(Character.toChars(cp))
+            val face = UNICODE_FACE[ch]
+            if (face != null) {
+                if (sb.isNotEmpty()) {
+                    out.add(OutPart.Text(sb.toString()))
+                    sb.setLength(0)
+                }
+                out.add(OutPart.Face(face, BotStickers.faceIndex(face) ?: 14))
+            } else {
+                sb.append(ch)
+            }
+            i += n
+        }
+        if (sb.isNotEmpty()) out.add(OutPart.Text(sb.toString()))
+        return out.ifEmpty { listOf(OutPart.Text(text)) }
+    }
+
     /** 解析一行里混着的文字、@ 与表情标记。 */
-    private fun parseLine(line: String): Bubble {
+    private fun parseLine(rawLine: String): Bubble {
         val allowEmoji = BotConfig.emojiEnabled.value
         val allowSticker = BotConfig.stickerEnabled.value
         val allowFav = BotConfig.favEmojiEnabled.value
+        val line = BARE_EMOJI.replace(rawLine, "[表情:随机]")
         val parts = ArrayList<OutPart>()
         var cursor = 0
         val matches = TOKEN.findAll(line).toList()
         if (matches.isEmpty()) {
-            return Bubble(listOf(OutPart.Text(line.trim())))
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return Bubble(emptyList())
+            return Bubble(expandEmoji(trimmed, allowEmoji))
         }
         for (m in matches) {
             if (m.range.first > cursor) {
@@ -201,13 +314,17 @@ object BotReply {
             if (t.isNotBlank()) parts.add(OutPart.Text(t))
         }
         if (parts.isEmpty()) return Bubble(emptyList())
-        // 气泡首尾的空格没意义，顺手清掉
+        // 把正文里的 Unicode 表情转换成 QQ 系统表情，并清掉气泡首尾空格
+        val expanded = ArrayList<OutPart>()
+        parts.forEach { p ->
+            if (p is OutPart.Text) expanded.addAll(expandEmoji(p.text, allowEmoji)) else expanded.add(p)
+        }
         val cleaned = ArrayList<OutPart>()
-        parts.forEachIndexed { idx, p ->
+        expanded.forEachIndexed { idx, p ->
             if (p is OutPart.Text) {
                 var t = p.text
-                if (idx == 0) t = t.trimStart()
-                if (idx == parts.lastIndex) t = t.trimEnd()
+                if (idx == 0 || (cleaned.isEmpty())) t = t.trimStart()
+                if (idx == expanded.lastIndex) t = t.trimEnd()
                 if (t.isNotEmpty()) cleaned.add(OutPart.Text(t))
             } else {
                 cleaned.add(p)

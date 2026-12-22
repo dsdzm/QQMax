@@ -202,9 +202,69 @@ object BotSessionStore {
     }.getOrDefault(emptyList())
 
     /** 在会话里查某条消息的发送者 uid（回复时用）。 */
-    fun senderUidOf(session: BotSession, msgId: Long): String = synchronized(lock) {
-        if (msgId == 0L) return@synchronized ""
-        session.turns.lastOrNull { it.msgId == msgId }?.senderUid.orEmpty()
+    fun senderUidOf(session: BotSession, msgId: Long): String =
+        findTurn(session, msgId)?.senderUid.orEmpty()
+
+    /** 按 QQ 消息 id 找会话里对应的记录（引用回复时校验目标并取原文/发送者）。 */
+    fun findTurn(session: BotSession, msgId: Long): StoredTurn? = synchronized(lock) {
+        if (msgId == 0L) return@synchronized null
+        session.turns.lastOrNull { it.msgId == msgId }
+    }
+
+    /** 根据私聊/群号找对应的 peerUid（DSH 通过 QQ 号发消息时用）。 */
+    fun peerUidFor(isGroup: Boolean, peerUin: Long): String? {
+        if (peerUin == 0L) return null
+        val prefix = if (isGroup) "g:" else "p:"
+        cache.values.firstOrNull {
+            it.isGroup == isGroup && it.peerUin == peerUin && it.peerUid.isNotBlank()
+        }?.let { return it.peerUid }
+        runCatching {
+            dir().listFiles { f -> f.isFile && f.name.endsWith(".json") }?.forEach { f ->
+                val obj = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return@forEach
+                val key = obj.optString("key")
+                if (!key.startsWith(prefix)) return@forEach
+                if (obj.optLong("peerUin") != peerUin) return@forEach
+                val uid = obj.optString("peerUid")
+                if (uid.isNotBlank()) return uid
+            }
+        }
+        return null
+    }
+
+    /**
+     * 当天所有会话的聊天流水（每日动态总结用）。
+     * 每行格式：`[会话名] 角色：内容`，按时间排序，总长限制在 [maxChars]。
+     */
+    fun dailyDigest(startMs: Long, endMs: Long, maxChars: Int = 4_000): String {
+        val lines = ArrayList<Pair<Long, String>>()
+        synchronized(lock) {
+            val keys = LinkedHashSet<String>()
+            keys.addAll(cache.keys)
+            runCatching {
+                dir().listFiles { f -> f.isFile && f.name.endsWith(".json") }?.forEach { f ->
+                    runCatching { JSONObject(f.readText()).optString("key") }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }?.let { keys.add(it) }
+                }
+            }
+            keys.forEach { key ->
+                val s = cache[key] ?: load(key) ?: return@forEach
+                val title = s.title.ifBlank { key }
+                s.turns.forEach { t ->
+                    if (t.at in startMs..endMs) {
+                        val who = if (t.role == "assistant") "我" else "对方"
+                        val text = t.text.replace('\n', ' ').trim()
+                        if (text.isNotEmpty()) lines.add(t.at to "[$title] $who：${text.take(160)}")
+                    }
+                }
+            }
+        }
+        if (lines.isEmpty()) return ""
+        val sb = StringBuilder()
+        lines.sortedBy { it.first }.forEach { (_, line) ->
+            if (sb.length + line.length + 1 > maxChars) return@forEach
+            sb.append(line).append('\n')
+        }
+        return sb.toString().trim()
     }
 
     /** 压缩成功后把前三 [count] 条移除。 */
