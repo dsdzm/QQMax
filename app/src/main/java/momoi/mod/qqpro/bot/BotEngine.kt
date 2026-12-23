@@ -113,6 +113,7 @@ object BotEngine : KernelBridge.Sink {
         startTickers()
         refreshGroupCandidates()
         if (BotConfig.bridgeEnabled.value) runCatching { BotBridgeServer.start() }
+        if (BotConfig.memesEnabled.value) BotMemes.warmUpAsync()
         if (BotConfig.stickerEnabled.value || BotConfig.favEmojiEnabled.value) {
             BotStickers.refreshAsync()
             BotStickers.ensureDescribedAsync()
@@ -403,6 +404,7 @@ object BotEngine : KernelBridge.Sink {
     private fun decide(session: BotSession) {
         if (!running || !BotConfig.enabled.value) return
         if (!BotSessionStore.hasPendingUser(session)) return
+        val decideStart = System.currentTimeMillis()
 
         val isGroup = session.isGroup
         val now = System.currentTimeMillis()
@@ -461,6 +463,9 @@ object BotEngine : KernelBridge.Sink {
         // 最后一句话是给模型的「此刻提示」，不属于聊天记录，不写回会话
         messages += LlmClient.Turn("user", finalHint(session, now, memeHint))
 
+        val promptMs = System.currentTimeMillis() - decideStart
+        val promptChars = messages.sumOf { it.content.length }
+        var llmStart = System.currentTimeMillis()
         var reply = try {
             LlmClient.chat(messages)
         } catch (e: LlmClient.LlmException) {
@@ -477,21 +482,28 @@ object BotEngine : KernelBridge.Sink {
             return
         }
 
+        var llmMs = System.currentTimeMillis() - llmStart
+
         // 工具循环：模型写 [工具:web_search ...] / [查梗:...] 时先取结果，再让它基于结果回复。
+        // 同一个调用只执行一次，模型重复输出同样标记时直接停止循环，避免白白多等几轮。
+        val seenCalls = HashSet<String>()
         var toolRound = 0
         while (toolRound < 3 && running && BotConfig.enabled.value) {
-            val calls = BotReply.extractToolCalls(reply)
+            val calls = BotReply.extractToolCalls(reply).filter { call ->
+                seenCalls.add(call.name.lowercase() + "|" + call.arg.trim().lowercase())
+            }
             if (calls.isEmpty()) break
             val results = StringBuilder()
             calls.take(3).forEach { call ->
                 val res = runToolCall(call.name, call.arg)
-                results.append("\n[").append(call.name).append("] ").append(res.take(5000)).append("\n")
+                results.append("\n[").append(call.name).append("] ").append(res.take(2500)).append("\n")
             }
             messages += LlmClient.Turn("assistant", reply)
             messages += LlmClient.Turn(
                 "user",
                 "【工具结果】" + results + "\n请根据以上结果正常回复对方；不要再输出工具标记（除非确实还需要再查一项）。",
             )
+            llmStart = System.currentTimeMillis()
             reply = try {
                 LlmClient.chat(messages)
             } catch (e: LlmClient.LlmException) {
@@ -505,8 +517,15 @@ object BotEngine : KernelBridge.Sink {
                 abandonPending(session, snapshotEndId)
                 return
             }
+            llmMs += System.currentTimeMillis() - llmStart
             toolRound++
         }
+        val prepareMs = promptMs
+        val restMs = (System.currentTimeMillis() - decideStart - prepareMs - llmMs).coerceAtLeast(0L)
+        Utils.log(
+            "bot: timing prompt=${prepareMs}ms llm=${llmMs}ms other=${restMs}ms " +
+                "chars=$promptChars turns=${history.size} hints=${memeHint.length} toolRounds=$toolRound"
+        )
 
         // [存表情]：把最近消息里的图片/表情存进收藏库，标记本身不发给对方
         var body = BotReply.stripToolCalls(reply)
@@ -909,8 +928,9 @@ object BotEngine : KernelBridge.Sink {
         if (memes) {
             append("【梗库与玩梗】\n")
             append("你的梗库已导入 ${BotMemes.count()} 条网络梗/流行语。聊天要像经常上网冲浪的人：语境合适就自然接梗、用梗、顺着对方的梗回一句（大概每两三条回复可以自然地用一次），但别每句都硬塞、别解释梗、别背百科。\n")
-            append("系统会在消息末尾附上跟当前消息相关的梗（【梗库参考】），有合适的就自然用上；想确认某个梗/网络词是什么意思、怎么用时，单独写 [查梗:关键词]，系统返回释义后再自然回复；想随口抛个梗/找灵感时可以写 [查梗:随机]，系统会从梗库随机给你一条参考。\n")
-            append("例如：对方说「绷不住了」，你可以回「这下真绷不住了」而不是解释词语；对方问「XX 是什么梗」，先查梗，再用自己的话简短回答或吐槽。\n")
+            append("系统会在消息末尾附上跟当前消息相关的梗（【梗库参考】），有合适的就自然用上，不用再查；只有确实想知道某个梗/网络词的准确含义、且参考里没给出来时才单独写 [查梗:关键词]；想随口抛个梗/找灵感时可以写 [查梗:随机]。\n")
+            append("例如：对方说「绷不住了」，你可以回「这下真绷不住了」而不是解释词语；对方问「XX 是什么梗」，参考里没有才查梗，再用自己的话简短回答或吐槽。\n")
+            append("注意：查梗/查工具都会多等一轮回复，非必要不要调用；能直接接话就直接回复。\n")
         }
         if (tools) {
             if (memes) append("\n")
@@ -919,6 +939,7 @@ object BotEngine : KernelBridge.Sink {
             append("- [工具:web_search 关键词] 联网搜索（也可简写 [搜索:关键词]）\n")
             append("- [工具:bili_search 关键词] 搜 B 站视频；[工具:bili_video BV号] 看视频信息；[工具:bili_subtitle BV号] 取字幕正文；[工具:bili_comments BV号] 看评论；[工具:bili_inbox] 看消息（也可简写 [B站:关键词]）\n")
             append("- [工具:http_fetch URL] 抓网页正文\n")
+            append("只在确实需要实时信息/联网查询时才调用；能直接回答就别调用，每次调用都会多等一轮。\n")
             append("如果调用失败或 DSH 没连上，就如实说查不到，别编造结果。\n")
         }
     }
@@ -1252,7 +1273,7 @@ object BotEngine : KernelBridge.Sink {
     private const val CHAT_RULES = """【聊天方式】
 你在用 QQ 跟人聊天。每行会单独变成一条消息气泡：
 1. 平时可以一次发 1~3 条消息，每条单独一行；
-2. 要说的事情多就正常发长消息：长回复写成一整行即可，不用为了短而拆碎，也不用压缩字数，系统会自动分条发出；
+2. 平时聊天尽量简短，一条通常几个字到两三句，别动不动写一大段；只有对方明确要你详细解释/写长内容时才发长消息（写成一整行，系统会自动分条）；
 3. 不要空行、编号、标题、Markdown，不要写 *动作* 或（旁白），不要以「- 」开头；
 4. 不要写思考过程，不要写「发了」「就这」「压到两条」这类自言自语，只写要发出去的话；
 5. 说人话：句子可以不完整，可以有「啊、吧、吗、嗯、唉」，可以不打句号。"""

@@ -132,7 +132,7 @@ class BotSettingsActivity : Activity() {
             gap(),
         )
         column.addView(numberRow("温度 ×1000", "0~2000，默认 700（即 0.7）；越高越随机", BotConfig.temperaturePermille), gap())
-        column.addView(numberRow("最大回复 token", "默认 1200", BotConfig.maxTokens), gap())
+        column.addView(numberRow("最大回复 token", "默认 1000（越小回复越快）", BotConfig.maxTokens), gap())
         column.addView(numberRow("上下文轮数", "每条会话保留最近几轮对话作为上下文，默认 12，越大多记得越久", BotConfig.historyTurns), gap())
         column.addView(numberRow("请求超时（毫秒）", "默认 60000", BotConfig.requestTimeoutMs), gap())
 

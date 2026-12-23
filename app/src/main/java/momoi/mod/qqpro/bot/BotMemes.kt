@@ -34,7 +34,11 @@ import java.util.zip.GZIPInputStream
  */
 object BotMemes {
 
-    data class Entry(val title: String, val tags: String, val summary: String, val aliases: String)
+    data class Entry(val title: String, val tags: String, val summary: String, val aliases: String) {
+        /** 预拆好的别名（加载时算一次，避免每次回复都为 8000 多条重复 split）。 */
+        val aliasList: List<String> = if (aliases.isBlank()) emptyList() else
+            aliases.split('、', ',', '，', ' ', ';', '；').map { it.trim() }.filter { it.length >= 2 }
+    }
 
     data class PluginInfo(val name: String, val file: String, val count: Int)
 
@@ -51,6 +55,7 @@ object BotMemes {
 
     private const val MAX_FILE_BYTES = 32 * 1024 * 1024
     private const val MAX_SUMMARY_CHARS = 1200
+    private const val SIG_CHECK_INTERVAL_MS = 5_000L
 
     @Volatile
     private var entries: List<Entry> = emptyList()
@@ -61,7 +66,18 @@ object BotMemes {
     @Volatile
     private var signature: String? = null
 
+    @Volatile
+    private var lastSigCheckAt: Long = 0L
+
     private val lock = Any()
+    private val cacheLock = Any()
+    private val searchCache = object : LinkedHashMap<String, String>(12, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 12
+    }
+    private val hintCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 16
+    }
+    private val SPLIT_RE = Regex("""[^\p{L}\p{N}]+""")
 
     private fun ctx(): Context = Utils.application
 
@@ -77,10 +93,21 @@ object BotMemes {
         pluginFiles().joinToString("|") { "${it.name}:${it.length()}:${it.lastModified()}" }
 
     private fun ensureLoaded() {
-        val sig = currentSignature()
-        if (sig == signature) return
+        val now = System.currentTimeMillis()
+        val sig = signature
+        // 已经加载过时，目录签名最多每 5 秒检查一次：提示词构建里会多次调用
+        // count()/isAvailable()，之前每次都 listFiles + stat 一次插件目录。
+        if (sig != null && now - lastSigCheckAt < SIG_CHECK_INTERVAL_MS) return
+        val cur = currentSignature()
+        if (cur == sig) {
+            lastSigCheckAt = now
+            return
+        }
         synchronized(lock) {
-            if (sig == signature) return
+            if (cur == signature) {
+                lastSigCheckAt = now
+                return
+            }
             val all = ArrayList<Entry>(8600)
             val infos = ArrayList<PluginInfo>()
             pluginFiles().forEach { f ->
@@ -95,10 +122,26 @@ object BotMemes {
             }
             entries = all
             plugins = infos
-            signature = sig
+            signature = cur
+            lastSigCheckAt = System.currentTimeMillis()
+            synchronized(cacheLock) {
+                searchCache.clear()
+                hintCache.clear()
+            }
             if (infos.isNotEmpty()) {
                 Utils.log("bot: meme plugins loaded: ${infos.joinToString { "${it.name}(${it.count})" }}")
             }
+        }
+    }
+
+    /** 后台预加载梗库，避免第一条消息才在回复链路上解析几 MB 的 JSON。 */
+    fun warmUpAsync() {
+        Thread {
+            runCatching { ensureLoaded() }
+        }.apply {
+            name = "qqmax-memes-warm"
+            isDaemon = true
+            start()
         }
     }
 
@@ -141,8 +184,13 @@ object BotMemes {
     fun reload() {
         synchronized(lock) {
             signature = null
+            lastSigCheckAt = 0L
             entries = emptyList()
             plugins = emptyList()
+            synchronized(cacheLock) {
+                searchCache.clear()
+                hintCache.clear()
+            }
         }
         ensureLoaded()
     }
@@ -389,82 +437,101 @@ object BotMemes {
         if (all.isEmpty()) {
             return "还没有导入梗库插件（机器人设置 → 主动·梗库插件·DSH → 导入梗库 JSON 插件）"
         }
+        val lim = limit.coerceIn(1, 5)
+        val cacheKey = "$lim|$q"
+        synchronized(cacheLock) { searchCache[cacheKey]?.let { return it } }
 
         val ql = q.lowercase()
         val tokens = tokenize(ql)
-        val scored = ArrayList<Pair<Entry, Int>>()
-        all.forEach { e ->
-            val title = e.title.lowercase()
-            val tags = e.tags.lowercase()
-            val aliases = e.aliases.lowercase()
-            val summary = e.summary.lowercase()
+        val scored = ArrayList<Pair<Entry, Int>>(512)
+        for (e in all) {
             var score = 0
-            if (title == ql) score += 200
-            if (title.contains(ql)) score += 90
-            if (ql.contains(title) && title.length >= 2) score += 60
-            if (aliases.contains(ql)) score += 70
-            if (tags.contains(ql)) score += 35
-            if (summary.contains(ql)) score += 20
+            val title = e.title
+            if (title.equals(q, ignoreCase = true)) score += 200
+            else if (title.contains(q, ignoreCase = true)) score += 90
+            else if (q.length >= 2 && q.contains(title, ignoreCase = true)) score += 60
+            if (e.aliases.contains(q, ignoreCase = true)) score += 70
+            if (e.tags.contains(q, ignoreCase = true)) score += 35
+
             if (tokens.isNotEmpty()) {
                 var tokenHit = 0
-                tokens.forEach { t ->
+                for (t in tokens) {
                     var hit = 0
-                    if (title.contains(t)) hit += 12
-                    if (aliases.contains(t)) hit += 8
-                    if (tags.contains(t)) hit += 5
-                    if (summary.contains(t)) hit += 2
+                    if (title.contains(t, ignoreCase = true)) hit += 12
+                    if (e.aliases.contains(t, ignoreCase = true)) hit += 8
+                    if (e.tags.contains(t, ignoreCase = true)) hit += 5
                     score += hit
                     if (hit > 0) tokenHit++
                 }
                 if (tokenHit > 1) score += tokenHit * 4
             }
+            // 释义只在前面都没命中时补查一次，避免对 8000 条长文本逐词扫描。
+            if (score == 0 && q.length >= 2 && e.summary.contains(q, ignoreCase = true)) score += 20
             if (score > 0) scored.add(e to score)
         }
-        if (scored.isEmpty()) return "梗库里没有找到「$q」"
-        val top = scored.sortedByDescending { it.second }.take(limit.coerceIn(1, 5))
-        return top.joinToString("\n") { (e, _) ->
-            val sum = e.summary.replace('\n', ' ').trim().take(320)
-            "「${e.title}」${if (e.tags.isNotBlank()) "（标签：${e.tags.take(60)}）" else ""}：$sum"
+        val out = if (scored.isEmpty()) {
+            "梗库里没有找到「$q」"
+        } else {
+            scored.sortedByDescending { it.second }.take(lim).joinToString("\n") { (e, _) ->
+                val sum = e.summary.replace('\n', ' ').trim().take(320)
+                "「${e.title}」${if (e.tags.isNotBlank()) "（标签：${e.tags.take(60)}）" else ""}：$sum"
+            }
         }
+        synchronized(cacheLock) { searchCache[cacheKey] = out }
+        return out
     }
 
     /**
      * 自动匹配当前新消息里提到的梗，供提示词注入（让模型「知道」梗库里有什么、能顺手接梗）。
      * 匹配标题 / 别名在消息里出现，或短消息的词命中标题；没有匹配返回空串。
+     *
+     * 性能注意：这条每条消息都会跑。之前对 8000 多条逐条 lowercase / split / tokensOf，
+     * 在小手表上要好几秒，直接把回复拖慢；现在只做无分配的大小写不敏感匹配并缓存结果。
      */
     fun hintsFor(text: String, limit: Int = 3): String {
-        val t = text.trim().lowercase()
+        val t = text.trim().lowercase().take(500)
         if (t.isEmpty()) return ""
         ensureLoaded()
         val all = entries
         if (all.isEmpty()) return ""
-        val scored = ArrayList<Pair<Entry, Int>>()
-        all.forEach { e ->
-            val title = e.title.lowercase()
-            val aliases = e.aliases.lowercase()
+        val cacheKey = "$limit|$t"
+        synchronized(cacheLock) {
+            hintCache[cacheKey]?.let { return it }
+        }
+        // 只有很短的消息才做词级兜底匹配，且只算一次候选词
+        val tokens = if (t.length <= 60) shortTokens(t) else emptyList()
+        val scored = ArrayList<Pair<Entry, Int>>(32)
+        for (e in all) {
             var score = 0
-            if (title.length >= 2 && t.contains(title)) score += 50 + minOf(title.length, 10) * 4
-            if (aliases.isNotBlank()) {
-                aliases.split('、', ',', '，', ' ').forEach { a ->
-                    val al = a.trim()
-                    if (al.length >= 2 && t.contains(al)) score += 30 + minOf(al.length, 8) * 2
+            val title = e.title
+            if (title.length >= 2 && t.contains(title, ignoreCase = true)) {
+                score += 50 + minOf(title.length, 10) * 4
+            }
+            if (score == 0) {
+                for (a in e.aliasList) {
+                    if (t.contains(a, ignoreCase = true)) {
+                        score += 30 + minOf(a.length, 8) * 2
+                        break
+                    }
                 }
             }
             // 短消息（对方只发一句/一个词）再按分词命中标题来补
-            if (t.length <= 60 && score == 0) {
-                tokensOf(t).forEach { tok ->
-                    if (tok.length >= 2 && title.contains(tok)) score += 10
-                    else if (tok.length >= 2 && aliases.contains(tok)) score += 5
+            if (score == 0 && tokens.isNotEmpty()) {
+                for (tok in tokens) {
+                    if (title.contains(tok, ignoreCase = true)) score += 10
+                    else if (e.aliases.contains(tok, ignoreCase = true)) score += 5
                 }
             }
             if (score > 0) scored.add(e to score)
         }
-        if (scored.isEmpty()) return ""
-        return scored.sortedByDescending { it.second }.take(limit.coerceIn(1, 5))
-            .joinToString("\n") { (e, _) ->
-                val sum = e.summary.replace('\n', ' ').trim().take(260)
-                "「${e.title}」${if (e.tags.isNotBlank()) "（${e.tags.take(40)}）" else ""}：$sum"
-            }
+        val out = if (scored.isEmpty()) "" else
+            scored.sortedByDescending { it.second }.take(limit.coerceIn(1, 5))
+                .joinToString("\n") { (e, _) ->
+                    val sum = e.summary.replace('\n', ' ').trim().take(260)
+                    "「${e.title}」${if (e.tags.isNotBlank()) "（${e.tags.take(40)}）" else ""}：$sum"
+                }
+        synchronized(cacheLock) { hintCache[cacheKey] = out }
+        return out
     }
 
     /** 随机挑一条梗的短释义（主动发消息时给模型一点梗灵感）。 */
@@ -484,22 +551,23 @@ object BotMemes {
         return "「${e.title}」：${e.summary.replace('\n', ' ').take(140)}"
     }
 
-    /** 把一段短消息分词：完整词（截 12 字）+ 中文二元组，用于在标题/别名里找匹配。 */
-    private fun tokensOf(s: String): List<String> {
+    /** 短消息候选词：完整词（截 12 字）+ 中文二元组，最多 48 个。 */
+    private fun shortTokens(s: String): List<String> {
         val out = LinkedHashSet<String>()
-        s.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }.forEach { w ->
-            if (w.length >= 2) out.add(w.take(12))
+        for (w in s.split(SPLIT_RE)) {
+            if (w.length < 2) continue
+            out.add(w.take(12))
             if (w.length in 3..12 && w.any { it.code > 0x2E80 }) {
                 for (i in 0 until w.length - 1) out.add(w.substring(i, i + 2))
             }
+            if (out.size >= 48) break
         }
         return out.toList()
     }
 
     private fun tokenize(s: String): List<String> {
-        val raw = s.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }
         val out = LinkedHashSet<String>()
-        raw.forEach { t ->
+        for (t in s.split(SPLIT_RE)) {
             if (t.length >= 2) out.add(t.take(12))
             // 中文长词补二元组，方便「急了急了」命中「急了」
             if (t.length in 3..8 && t.any { it.code > 0x2E80 }) {

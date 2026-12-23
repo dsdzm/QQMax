@@ -32,7 +32,7 @@ object BotConfig {
     )
     /** Temperature × 1000 (0..2000). 700 = 0.7. Stored as an Int so the number pad works. */
     val temperaturePermille = IntPref("bot_temperature_permille", 700)
-    val maxTokens = IntPref("bot_max_tokens", 1200)
+    val maxTokens = IntPref("bot_max_tokens", 1000)
     /** How many previous turns (user+assistant pairs) to send with each request. */
     val historyTurns = IntPref("bot_history_turns", 12)
     val requestTimeoutMs = IntPref("bot_request_timeout_ms", 60_000)
