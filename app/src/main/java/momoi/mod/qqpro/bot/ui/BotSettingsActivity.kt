@@ -128,12 +128,12 @@ class BotSettingsActivity : Activity() {
         column.addView(textRow("模型", "如 deepseek-chat / gpt-4o-mini；可点下方按钮从服务端获取", BotConfig.model), gap())
         column.addView(modelsButton(), gap())
         column.addView(
-            textRow("系统提示词", "给模型的人设与规则，可留空", BotConfig.systemPrompt, multiLine = true),
+            textRow("系统提示词（人设）", "给模型的初始人设与规则，可留空；AI 也能在聊天中输出 [改人设:...] 自己更新它", BotConfig.systemPrompt, multiLine = true),
             gap(),
         )
         column.addView(numberRow("温度 ×1000", "0~2000，默认 700（即 0.7）；越高越随机", BotConfig.temperaturePermille), gap())
-        column.addView(numberRow("最大回复 token", "默认 800", BotConfig.maxTokens), gap())
-        column.addView(numberRow("上下文轮数", "每条会话保留最近几轮对话作为上下文，0 表示不带历史", BotConfig.historyTurns), gap())
+        column.addView(numberRow("最大回复 token", "默认 1200", BotConfig.maxTokens), gap())
+        column.addView(numberRow("上下文轮数", "每条会话保留最近几轮对话作为上下文，默认 12，越大多记得越久", BotConfig.historyTurns), gap())
         column.addView(numberRow("请求超时（毫秒）", "默认 60000", BotConfig.requestTimeoutMs), gap())
 
         column.addView(sectionTitle("回复策略", "不再需要 @：由 AI 自己决定回不回，不想回就输出 [已读]"))
@@ -147,7 +147,7 @@ class BotSettingsActivity : Activity() {
         column.addView(textRow("点名前缀", "逗号分隔，如：小D,ds；旧规则与提示用", BotConfig.prefixes), gap())
         column.addView(numberRow("群消息合并等待（毫秒）", "默认 1500，连续几句并成一次判断；0 表示不等", BotConfig.groupSettleMs), gap())
         column.addView(numberRow("群聊回复冷却（秒）", "默认 5，同一群两次回复的最小间隔；0 不限", BotConfig.replyCooldownSec), gap())
-        column.addView(numberRow("群聊上下文条数", "默认 16，判断前带上最近多少条群消息", BotConfig.groupContextTurns), gap())
+        column.addView(numberRow("群聊上下文条数", "默认 30，判断前带上最近多少条群消息", BotConfig.groupContextTurns), gap())
         column.addView(numberRow("单条输入最大字数", "默认 2000，超出截断", BotConfig.maxInputChars), gap())
         column.addView(numberRow("回复总字数上限", "默认 3000，超出截断；长消息自动分片发送", BotConfig.maxReplyChars), gap())
         column.addView(numberRow("最多连发几条", "默认 4，模型用换行分条时的气泡数上限", BotConfig.maxBubbles), gap())
@@ -159,11 +159,11 @@ class BotSettingsActivity : Activity() {
         )
         column.addView(numberRow("整理阈值（条）", "未整理消息达到多少条触发一次整理，默认 12", BotConfig.memoryTriggerCount), gap())
         column.addView(numberRow("整理阈值（字）", "未整理内容达到多少字触发，默认 1200", BotConfig.memoryTriggerChars), gap())
-        column.addView(numberRow("注入记忆条数", "每次聊天最多带多少条记忆，默认 12", BotConfig.memoryMaxInject), gap())
+        column.addView(numberRow("注入记忆条数", "每次聊天最多带多少条记忆，默认 20（永久/重要记忆优先保留）", BotConfig.memoryMaxInject), gap())
         column.addView(memoryInfoButton(), gap())
         column.addView(clearMemoryButton(), gap())
 
-        column.addView(sectionTitle("表情与图片", "模型可在回复里写 [表情:名字]，发表情/表情包/收藏表情，也可看图"))
+        column.addView(sectionTitle("表情与图片", "模型优先发收藏表情 [表情:f编号]，也会用系统表情/表情包；可看图"))
         column.addView(switchRow("允许系统表情", "如 [表情:微笑] / [表情:偷笑]（QQ 小黄脸）", BotConfig.emojiEnabled), gap())
         column.addView(
             switchRow("允许表情包", "使用本机 QQ 已同步的商城表情包，按名字或 [表情:随机] 发送", BotConfig.stickerEnabled),
@@ -186,7 +186,7 @@ class BotSettingsActivity : Activity() {
         column.addView(switchRow("每日动态总结", "每天定时总结今天的聊天动态发给主人", BotConfig.dailySummaryEnabled), gap())
         column.addView(numberRow("每日总结时间（0-23 点）", "默认 22，即晚上 10 点后发", BotConfig.dailySummaryHour), gap())
         column.addView(
-            switchRow("网络梗库（JSON 插件）", "不内置；导入梗库 JSON 插件后模型可写 [查梗:关键词] 查询", BotConfig.memesEnabled),
+            switchRow("网络梗库（JSON 插件）", "不内置；导入梗库 JSON 插件后模型会自动参考相关梗、自己用梗，也可写 [查梗:关键词] 查询", BotConfig.memesEnabled),
             gap(),
         )
         column.addView(memeImportButton(), gap())

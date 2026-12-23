@@ -32,9 +32,9 @@ object BotConfig {
     )
     /** Temperature × 1000 (0..2000). 700 = 0.7. Stored as an Int so the number pad works. */
     val temperaturePermille = IntPref("bot_temperature_permille", 700)
-    val maxTokens = IntPref("bot_max_tokens", 800)
+    val maxTokens = IntPref("bot_max_tokens", 1200)
     /** How many previous turns (user+assistant pairs) to send with each request. */
-    val historyTurns = IntPref("bot_history_turns", 6)
+    val historyTurns = IntPref("bot_history_turns", 12)
     val requestTimeoutMs = IntPref("bot_request_timeout_ms", 60_000)
 
     // ── triggers / reply policy ─────────────────────────────────────────────────
@@ -54,7 +54,7 @@ object BotConfig {
     /** 同一会话两次回复之间的最小间隔（秒），0 = 不限制。 */
     val replyCooldownSec = IntPref("bot_reply_cooldown_sec", 5)
     /** 群聊决策时附带最近多少条群消息。 */
-    val groupContextTurns = IntPref("bot_group_context_turns", 16)
+    val groupContextTurns = IntPref("bot_group_context_turns", 30)
     val maxInputChars = IntPref("bot_max_input_chars", 2_000)
     /** 单次回复的总字数上限（默认 3000）；超出部分截断，超长文本会由发送端自动分片发出。 */
     val maxReplyChars = IntPref("bot_max_reply_chars_v2", 3_000)
@@ -66,7 +66,7 @@ object BotConfig {
     /** 未整理内容达到多少字符触发压缩。 */
     val memoryTriggerChars = IntPref("bot_memory_trigger_chars", 1_200)
     /** 每次对话最多注入多少条记忆。 */
-    val memoryMaxInject = IntPref("bot_memory_max_inject", 12)
+    val memoryMaxInject = IntPref("bot_memory_max_inject", 20)
 
     // ── emoji / stickers ────────────────────────────────────────────────────────
     val emojiEnabled = BooleanPref("bot_emoji_enabled", true)

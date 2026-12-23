@@ -417,15 +417,24 @@ object BotEngine : KernelBridge.Sink {
         val snapshotEndId = BotSessionStore.lastId(session)
         val handledBefore = session.handledUpToId
         val contextLimit = if (isGroup) {
-            BotConfig.groupContextTurns.value.coerceIn(4, 60)
+            BotConfig.groupContextTurns.value.coerceIn(4, 100)
         } else {
-            (BotConfig.historyTurns.value.coerceIn(0, 20) * 2).coerceAtLeast(2)
+            (BotConfig.historyTurns.value.coerceIn(0, 40) * 2).coerceAtLeast(2)
         }
         val history = BotSessionStore.snapshot(session, contextLimit)
         if (history.isEmpty()) return
 
+        // 本次新收到的消息文本：用来给梗库做自动匹配、给收藏表情做相关排序
+        val newText = history.asSequence()
+            .filter { it.role == "user" && it.id > handledBefore }
+            .joinToString(" ") { it.text }
+            .take(800)
+        val memeHint = if (BotConfig.memesEnabled.value && newText.isNotBlank()) {
+            runCatching { BotMemes.hintsFor(newText) }.getOrDefault("")
+        } else ""
+
         val messages = ArrayList<LlmClient.Turn>()
-        messages += LlmClient.Turn("system", buildSystemPrompt(session, now))
+        messages += LlmClient.Turn("system", buildSystemPrompt(session, now, newText))
         var imageBudget = if (BotConfig.visionEnabled.value) 2 else 0
         var newHeaderInserted = false
         history.forEach { t ->
@@ -450,7 +459,7 @@ object BotEngine : KernelBridge.Sink {
             messages += LlmClient.Turn(role, content, images)
         }
         // 最后一句话是给模型的「此刻提示」，不属于聊天记录，不写回会话
-        messages += LlmClient.Turn("user", finalHint(session, now))
+        messages += LlmClient.Turn("user", finalHint(session, now, memeHint))
 
         var reply = try {
             LlmClient.chat(messages)
@@ -507,6 +516,28 @@ object BotEngine : KernelBridge.Sink {
             body = SAVE_TAG.replace(body, "").trim()
             if (body.isEmpty()) body = if (refs.isEmpty()) "没找到可以存的表情" else "存好了"
             lastDecision = if (refs.isEmpty()) "没有可存的表情" else "已存表情"
+        }
+
+        // [改人设:...]：AI 自己修改自己的人设，保存到系统提示词（标记不发给对方）
+        val personaUpdate = BotReply.extractPersonaUpdate(body)
+        if (personaUpdate.persona.isNotEmpty()) {
+            val oldPersona = BotConfig.systemPrompt.value.trim()
+            if (personaUpdate.persona != oldPersona) {
+                BotConfig.systemPrompt.value = personaUpdate.persona
+                Utils.log("bot: persona updated by AI: ${personaUpdate.persona.take(80)}")
+            }
+            lastDecision = "已更新人设"
+            body = personaUpdate.rest
+            if (body.isBlank() || BotReply.isSilent(body)) {
+                // 只改了人设、不需要发消息：按已读处理
+                lastError = ""
+                readAway.incrementAndGet()
+                session.lastDecisionAt = System.currentTimeMillis()
+                session.handledUpToId = maxOf(session.handledUpToId, snapshotEndId)
+                BotSessionStore.save(session)
+                scheduleMemory(session)
+                return
+            }
         }
 
         // 模型决定不回
@@ -579,6 +610,10 @@ object BotEngine : KernelBridge.Sink {
         if (n == "meme_search" || n == "meme" || n == "chageng") {
             if (!BotConfig.memesEnabled.value) return "梗库未启用"
             if (!BotMemes.isAvailable()) return "梗库插件未导入"
+            val q = arg.trim()
+            if (q == "随机" || q == "随便" || q == "来一个" || q.equals("random", true)) {
+                return BotMemes.randomSnippet(280) ?: "梗库为空"
+            }
             return BotMemes.search(arg, 4)
         }
         if (!BotConfig.toolsEnabled.value) return "外部工具未启用"
@@ -727,9 +762,17 @@ object BotEngine : KernelBridge.Sink {
             val content = if (role == "user" && t.msgId != 0L) "[#${t.msgId}] ${t.text}" else t.text
             messages += LlmClient.Turn(role, content)
         }
-        val hint = "（系统提示，主人看不到这条）现在是 ${timeText(now)}。你想主动给主人发一条 QQ 消息：" +
-            "可以关心主人现在在做什么、分享你刚想到的一件事或刚刷到的梗，或接上次的话题。" +
-            "自然、口语、1~3 句，不要发「在吗」这种空话；可以配 [表情:随机] 或合适的表情。直接输出要发的内容。"
+        val hint = buildString {
+            append("（系统提示，主人看不到这条）现在是 ${timeText(now)}。你想主动给主人发一条 QQ 消息：")
+            append("可以关心主人现在在做什么、分享你刚想到的一件事或刚刷到的梗，或接上次的话题。")
+            append("自然、口语、1~3 句，不要发「在吗」这种空话；可以配 [表情:随机] 或合适的收藏表情。直接输出要发的内容。")
+            if (BotConfig.memesEnabled.value && BotMemes.isAvailable()) {
+                val sample = runCatching { BotMemes.randomSnippet(100) }.getOrNull()
+                if (!sample.isNullOrBlank()) {
+                    append("\n如果想用梗，可以参考梗库里的这条（合适才用，不要生搬硬套）：").append(sample)
+                }
+            }
+        }
         messages += LlmClient.Turn("user", hint)
 
         val reply = try {
@@ -739,7 +782,15 @@ object BotEngine : KernelBridge.Sink {
             Utils.log("bot: proactive chat failed: $t")
             return
         }
-        val body = BotReply.stripToolCalls(BotReply.stripThinking(reply)).trim()
+        var body = BotReply.stripToolCalls(BotReply.stripThinking(reply)).trim()
+        val proactivePersona = BotReply.extractPersonaUpdate(body)
+        if (proactivePersona.persona.isNotEmpty()) {
+            if (proactivePersona.persona != BotConfig.systemPrompt.value.trim()) {
+                BotConfig.systemPrompt.value = proactivePersona.persona
+                Utils.log("bot: persona updated by AI (proactive): ${proactivePersona.persona.take(80)}")
+            }
+            body = proactivePersona.rest
+        }
         if (body.isEmpty() || BotReply.isSilent(body)) return
         if (!sendOutBubbles(session, body, maxBubbles = 3, maxChars = 1500)) {
             lastError = "主动消息发送失败"
@@ -782,9 +833,10 @@ object BotEngine : KernelBridge.Sink {
 
     // ── prompt ──────────────────────────────────────────────────────────────────
 
-    private fun buildSystemPrompt(session: BotSession, now: Long): String = buildString {
+    private fun buildSystemPrompt(session: BotSession, now: Long, focusText: String = ""): String = buildString {
         val persona = BotConfig.systemPrompt.value.trim()
         if (persona.isNotEmpty()) append(persona).append("\n\n")
+        append(PERSONA_RULES).append("\n\n")
 
         append(CHAT_RULES).append("\n\n")
         append(if (session.isGroup) GROUP_RULES else PRIVATE_RULES).append("\n\n")
@@ -793,7 +845,7 @@ object BotEngine : KernelBridge.Sink {
             append("【图片】对方发来的图片如果随消息一起给你看，直接结合图片内容回应即可；看不到时不要假装看到了。\n\n")
         }
 
-        val emoji = emojiRules()
+        val emoji = emojiRules(focusText)
         if (emoji.isNotEmpty()) append(emoji).append("\n\n")
 
         val tools = toolRules()
@@ -817,40 +869,52 @@ object BotEngine : KernelBridge.Sink {
         append("。\n")
     }
 
-    private fun emojiRules(): String = buildString {
+    private fun emojiRules(focusText: String = ""): String = buildString {
         val allowEmoji = BotConfig.emojiEnabled.value
         val allowSticker = BotConfig.stickerEnabled.value
         val allowFav = BotConfig.favEmojiEnabled.value
         if (!allowEmoji && !allowSticker && !allowFav) return ""
-        append("【表情】\n可以在消息里穿插表情，格式就写 [表情:编号或名字]，系统会自动变成表情发出去。\n")
-        append("表情是聊天的一部分，必须主动用：气氛合适、想表达情绪/开玩笑/回应表情/损人/装傻时，直接加一个 [表情:编号] 或 [表情:随机]，不用等对方要求；也可以单独发一行 [表情:编号]。\n")
-        append("每次回复尽量带至少一个表情（大约每两三条至少一个贴切的）；实在拿不准选哪个就写 [表情:随机]，系统会随机发一张收藏表情或系统表情，不要只发纯文字。\n")
-        append("也可以直接写 [发表情] 让系统随机发一张；写 Unicode 表情（😂👍😭）也会自动变成 QQ 表情。\n")
-        append("别人发来的表情包会自动存进你的收藏表情库，等下面的概括出现后也能用 [表情:f编号] 发出来；对方让你「存表情」时，在回复里写 [存表情]，系统会保存这次会话里最近的图片/表情且不会把这个标记发出去。\n")
-        if (allowEmoji) {
-            append("可用系统表情：").append(BotStickers.promptFaceNames()).append("。\n")
+        append("【表情】\n")
+        append("表情是聊天的一部分，必须主动用：气氛合适、想表达情绪/开玩笑/回应表情/损人/装傻时，就在回复里加一个标记，不用等对方要求；也可以单独发一行 [表情:编号]。每次回复尽量带至少一个表情或表情包，别只发纯文字。\n")
+        append("写法：[表情:f3] 收藏表情（按编号）、[表情:m2] 商城表情包（按编号）、[表情:微笑] QQ 系统小黄脸、[表情:随机] 随机发一张、[发表情] 也可以；直接写 Unicode 表情（😂👍😭）会自动变成系统表情。\n")
+        if (allowFav) {
+            val favCount = BotStickers.favCount()
+            if (favCount > 0) {
+                append("【你的收藏表情】共 ${favCount} 个——这些是你的个人收藏，最像真人聊天，优先用它们！按下面的编号挑和当前语境最贴切的一个写 [表情:f编号]（如 [表情:f2]），相关或贴切的排在最前面：\n")
+                append(BotStickers.favCatalogFor(focusText, 900, 36)).append("\n")
+            } else {
+                BotStickers.ensureFavsLoadedAsync()
+                append("【你的收藏表情】暂时还没加载到（可稍后在设置里点刷新表情）；先别写 f 编号，用系统表情或 [表情:随机]。\n")
+            }
         }
-        if (allowSticker || allowFav) {
-            val catalog = BotStickers.catalog()
-            if (catalog.isNotEmpty()) {
-                append("可用表情清单（编号=画面或含义，挑和当前语境最贴切的一个，例如 [表情:m3] 或 [表情:f2]，不要硬套）：\n")
-                append(catalog).append("\n")
+        if (allowEmoji) {
+            append("【QQ 系统表情】可用：").append(BotStickers.promptFaceNames()).append("（用来辅助语气/标点，别从头到尾只会用小黄脸）。\n")
+        }
+        if (allowSticker) {
+            val sc = BotStickers.stickerCatalog(700, 28)
+            if (sc.isNotEmpty()) {
+                append("【商城表情包】可用（偶尔用）：").append(sc).append("\n")
                 append("也可以写 [表情:随机] 随机发一张表情或表情包。\n")
             } else {
                 append("也可以写 [表情:随机] 随机发一张表情或表情包。\n")
             }
         }
+        append("别人发来的表情包会自动存进你的收藏表情库，等概括出现后也能用 [表情:f编号] 发出来；对方让你「存表情」时，在回复里写 [存表情]，系统会保存最近聊天里的图片/表情且不会把这个标记发出去。\n")
     }
 
     private fun toolRules(): String = buildString {
         val memes = BotConfig.memesEnabled.value && BotMemes.isAvailable()
         val tools = BotConfig.toolsEnabled.value
         if (!memes && !tools) return ""
-        append("【查梗与外部工具】\n")
         if (memes) {
-            append("你有一个网络梗库（用户导入的梗库插件）。想确认某个梗/网络流行语/抽象话是什么意思、怎么用，写 [查梗:关键词]；系统会把释义回给你，你再自然回复（不要原样背百科）。\n")
+            append("【梗库与玩梗】\n")
+            append("你的梗库已导入 ${BotMemes.count()} 条网络梗/流行语。聊天要像经常上网冲浪的人：语境合适就自然接梗、用梗、顺着对方的梗回一句（大概每两三条回复可以自然地用一次），但别每句都硬塞、别解释梗、别背百科。\n")
+            append("系统会在消息末尾附上跟当前消息相关的梗（【梗库参考】），有合适的就自然用上；想确认某个梗/网络词是什么意思、怎么用时，单独写 [查梗:关键词]，系统返回释义后再自然回复；想随口抛个梗/找灵感时可以写 [查梗:随机]，系统会从梗库随机给你一条参考。\n")
+            append("例如：对方说「绷不住了」，你可以回「这下真绷不住了」而不是解释词语；对方问「XX 是什么梗」，先查梗，再用自己的话简短回答或吐槽。\n")
         }
         if (tools) {
+            if (memes) append("\n")
+            append("【外部工具】\n")
             append("需要实时信息、联网搜索、刷 B 站看视频/评论/动态时，单独输出一行 [工具:名称 参数]，系统会调用 DSH 并把结果交给你，拿到结果后你再正常回复；这行标记不会发给对方。可用工具：\n")
             append("- [工具:web_search 关键词] 联网搜索（也可简写 [搜索:关键词]）\n")
             append("- [工具:bili_search 关键词] 搜 B 站视频；[工具:bili_video BV号] 看视频信息；[工具:bili_subtitle BV号] 取字幕正文；[工具:bili_comments BV号] 看评论；[工具:bili_inbox] 看消息（也可简写 [B站:关键词]）\n")
@@ -859,9 +923,9 @@ object BotEngine : KernelBridge.Sink {
         }
     }
 
-    private fun finalHint(session: BotSession, now: Long): String {
+    private fun finalHint(session: BotSession, now: Long, memeHint: String = ""): String {
         val clock = hourMinute(now)
-        return if (session.isGroup) {
+        val base = if (session.isGroup) {
             "（系统提示，群里的人看不到这条消息）现在是 $clock。只看上面【本次新收到的消息】决定要不要在这个群里说话：" +
                 "新消息跟你有关或接得上才接；上面的旧聊天记录只是背景，旧消息里出现过你的名字、@ 或关键词不代表现在在叫你，不要因此回复。" +
                 "想接话就直接按格式发；不想接就只输出 [已读]，不要解释。"
@@ -869,6 +933,9 @@ object BotEngine : KernelBridge.Sink {
             "（系统提示，对方看不到这条消息）现在是 $clock。请回复上面【本次新收到的消息】；" +
                 "不想回或没什么可说的，就只输出 [已读]，不要解释。"
         }
+        if (memeHint.isBlank()) return base
+        return base + "\n【梗库参考】这些梗可能和当前消息有关（来自你的梗库）：\n" + memeHint +
+            "\n如果和语境契合就自然接梗/用梗，不契合就忽略，不要生硬地提梗或背释义。"
     }
 
     private fun timeText(now: Long): String {
@@ -1189,6 +1256,12 @@ object BotEngine : KernelBridge.Sink {
 3. 不要空行、编号、标题、Markdown，不要写 *动作* 或（旁白），不要以「- 」开头；
 4. 不要写思考过程，不要写「发了」「就这」「压到两条」这类自言自语，只写要发出去的话；
 5. 说人话：句子可以不完整，可以有「啊、吧、吗、嗯、唉」，可以不打句号。"""
+
+    private const val PERSONA_RULES =
+        "【你自己的人设】上面是你的当前人设。你可以自己调整它：当主人要求你改人设、换性格/称呼/说话风格，" +
+            "或者你觉得应该微调自己的设定时，在回复最后另起一行写 [改人设:新的完整人设文本]。" +
+            "这行标记不会发给对方，系统会把它保存成你以后的人设（新文本里请把仍想保留的设定写全）。" +
+            "没有明确理由不要频繁改人设。"
 
     private const val NEW_MESSAGES_MARKER =
         "【下面是本次新收到的消息】请只根据这些新消息判断是否要接话；上面的历史消息只作背景参考，" +

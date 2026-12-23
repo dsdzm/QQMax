@@ -74,6 +74,25 @@ object BotReply {
 
     data class ToolCall(val name: String, val arg: String, val raw: String)
 
+    /** `[改人设:新的完整人设]`：AI 自己修改自己的人设，由 BotEngine 保存到 BotConfig.systemPrompt。 */
+    private val PERSONA_TAG = Regex(
+        """[\[【［]\s*(?:改\s*人\s*设|修改人设|更新人设|设置人设|新?人设|persona)\s*[:：]\s*([^\]】］\n]{1,3000})\s*[\]】］]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    data class PersonaUpdate(val persona: String, val rest: String)
+
+    /** 从回复里取出 [改人设:...]（可能和正文混在一起）；返回新人设与去掉标记后的正文。 */
+    fun extractPersonaUpdate(raw: String): PersonaUpdate {
+        if (!PERSONA_TAG.containsMatchIn(raw)) return PersonaUpdate("", raw)
+        val matches = PERSONA_TAG.findAll(raw).toList()
+        val persona = matches.lastOrNull()?.groupValues?.get(1)?.trim()
+            ?.trim('「', '」', '"', '“', '”', '\'', ' ')
+            .orEmpty()
+        val rest = PERSONA_TAG.replace(raw, "").trim()
+        return PersonaUpdate(persona, rest)
+    }
+
     private val BARE_EMOJI = Regex("""[\[【［]\s*(?:发表情|表情包|表情)\s*[\]】］]""")
     private val TOOL_TAG = Regex(
         """[\[【［]\s*(?:工具|tool|调用)\s*[:：]\s*([A-Za-z_][A-Za-z0-9_]*)\s*([^\]】］]*?)\s*[\]】］]""",

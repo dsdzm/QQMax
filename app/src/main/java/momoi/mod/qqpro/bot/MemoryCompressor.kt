@@ -22,10 +22,10 @@ object MemoryCompressor {
         private set
 
     private const val MIN_MESSAGES = 4
-    private const val MAX_EVENTS = 5
-    private const val MAX_EVENT_CHARS = 60
-    private const val TRANSCRIPT_BUDGET = 6_000
-    private const val REMEMBERED_LIMIT = 12
+    private const val MAX_EVENTS = 8
+    private const val MAX_EVENT_CHARS = 80
+    private const val TRANSCRIPT_BUDGET = 3_600
+    private const val REMEMBERED_LIMIT = 20
 
     private val MARKER = Regex("""^\[([*!~-])\]\s*(.+)$""")
     private val MERGE = Regex("""^\[=(\d+)\]\s*(.+)$""")
@@ -137,7 +137,7 @@ object MemoryCompressor {
     }
 
     private fun compressInstruction(remembered: List<String>): String = buildString {
-        append("把下面的聊天记录拆成 1~5 条「你以后会记住的事」，每行一条。\n\n")
+        append("把下面的聊天记录拆成 1~8 条「你以后会记住的事」，每行一条。\n\n")
         append("格式：标记 + 空格 + 内容。\n")
         if (remembered.isNotEmpty()) {
             append("\n【你已经记得的事】（带编号，供你对照）\n")
@@ -154,9 +154,9 @@ object MemoryCompressor {
                 "[!] 情绪波动很大的：吵架、开心、难过、惊喜、离别\n" +
                 "[-] 普通的事：聊过什么、做过什么、知道了什么小习惯\n\n" +
                 "要求：\n" +
-                "- 一条一件事，30 字以内，用「对方」「用户」「你」或群友昵称来写，不要写「用户说、我回答」的流水账。\n" +
-                "- 保留名字、地点、数字、昵称、具体细节。\n" +
-                "- 平淡的日常最多留一条，宁可少写也不要凑数。\n" +
+                "- 一条一件事，40 字以内，用「对方」「用户」「你」或群友昵称来写，不要写「用户说、我回答」的流水账。\n" +
+                "- 尽量保留名字、地点、数字、日期、昵称、约定、喜好、梗和具体细节。\n" +
+                "- 平淡的日常最多留一条，宁可少写也不要凑数；别漏掉重要的事。\n" +
                 "- 只输出这些行，不要标题、不要解释、不要空行。"
         )
     }

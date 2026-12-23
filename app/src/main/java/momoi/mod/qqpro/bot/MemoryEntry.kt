@@ -163,12 +163,16 @@ object MemoryRender {
 
     fun render(entries: List<MemoryEntry>, now: Long, max: Int): String {
         if (entries.isEmpty() || max <= 0) return ""
-        val alive = entries
-            .filter { !it.isFaded(now) }
-            .sortedBy { it.at }
-            .takeLast(max)
+        val alive = entries.filter { !it.isFaded(now) }
         if (alive.isEmpty()) return ""
-        return alive.joinToString("\n") { e ->
+        // 不是只取最新的几条：永久记忆 / 印象最深的（保留度高）优先，最近的在同档内优先。
+        // 否则聊久了早期的重要约定会被新记忆挤出提示词。
+        val selected = alive.sortedWith(
+            compareByDescending<MemoryEntry> { it.permanent }
+                .thenByDescending { it.retention(now) }
+                .thenByDescending { it.at }
+        ).take(max).sortedBy { it.at }
+        return selected.joinToString("\n") { e ->
             val body = if (e.isBlurred(now)) e.blurredText() else e.text
             "- (${whenText(e.at, now)}) $body"
         }

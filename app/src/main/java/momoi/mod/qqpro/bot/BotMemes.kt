@@ -380,8 +380,8 @@ object BotMemes {
 
     // ── 查询 ────────────────────────────────────────────────────────────────────
 
-    /** 查梗，返回给模型看的几行结果。 */
-    fun search(query: String, limit: Int = 3): String {
+    /** 查梗，返回给模型看的几行结果（释义尽量完整，模型才能学会并用出来）。 */
+    fun search(query: String, limit: Int = 4): String {
         val q = query.trim()
         if (q.isEmpty()) return "缺少要查的梗"
         ensureLoaded()
@@ -423,9 +423,57 @@ object BotMemes {
         if (scored.isEmpty()) return "梗库里没有找到「$q」"
         val top = scored.sortedByDescending { it.second }.take(limit.coerceIn(1, 5))
         return top.joinToString("\n") { (e, _) ->
-            val sum = e.summary.replace('\n', ' ').trim().take(140)
-            "「${e.title}」${if (e.tags.isNotBlank()) "（标签：${e.tags.take(50)}）" else ""}：$sum"
+            val sum = e.summary.replace('\n', ' ').trim().take(320)
+            "「${e.title}」${if (e.tags.isNotBlank()) "（标签：${e.tags.take(60)}）" else ""}：$sum"
         }
+    }
+
+    /**
+     * 自动匹配当前新消息里提到的梗，供提示词注入（让模型「知道」梗库里有什么、能顺手接梗）。
+     * 匹配标题 / 别名在消息里出现，或短消息的词命中标题；没有匹配返回空串。
+     */
+    fun hintsFor(text: String, limit: Int = 3): String {
+        val t = text.trim().lowercase()
+        if (t.isEmpty()) return ""
+        ensureLoaded()
+        val all = entries
+        if (all.isEmpty()) return ""
+        val scored = ArrayList<Pair<Entry, Int>>()
+        all.forEach { e ->
+            val title = e.title.lowercase()
+            val aliases = e.aliases.lowercase()
+            var score = 0
+            if (title.length >= 2 && t.contains(title)) score += 50 + minOf(title.length, 10) * 4
+            if (aliases.isNotBlank()) {
+                aliases.split('、', ',', '，', ' ').forEach { a ->
+                    val al = a.trim()
+                    if (al.length >= 2 && t.contains(al)) score += 30 + minOf(al.length, 8) * 2
+                }
+            }
+            // 短消息（对方只发一句/一个词）再按分词命中标题来补
+            if (t.length <= 60 && score == 0) {
+                tokensOf(t).forEach { tok ->
+                    if (tok.length >= 2 && title.contains(tok)) score += 10
+                    else if (tok.length >= 2 && aliases.contains(tok)) score += 5
+                }
+            }
+            if (score > 0) scored.add(e to score)
+        }
+        if (scored.isEmpty()) return ""
+        return scored.sortedByDescending { it.second }.take(limit.coerceIn(1, 5))
+            .joinToString("\n") { (e, _) ->
+                val sum = e.summary.replace('\n', ' ').trim().take(260)
+                "「${e.title}」${if (e.tags.isNotBlank()) "（${e.tags.take(40)}）" else ""}：$sum"
+            }
+    }
+
+    /** 随机挑一条梗的短释义（主动发消息时给模型一点梗灵感）。 */
+    fun randomSnippet(maxChars: Int = 110): String? {
+        ensureLoaded()
+        val all = entries
+        if (all.isEmpty()) return null
+        val e = all[kotlin.random.Random.nextInt(all.size)]
+        return "「${e.title}」：${e.summary.replace('\n', ' ').trim().take(maxChars)}"
     }
 
     fun random(): String? {
@@ -434,6 +482,18 @@ object BotMemes {
         if (all.isEmpty()) return null
         val e = all[kotlin.random.Random.nextInt(all.size)]
         return "「${e.title}」：${e.summary.replace('\n', ' ').take(140)}"
+    }
+
+    /** 把一段短消息分词：完整词（截 12 字）+ 中文二元组，用于在标题/别名里找匹配。 */
+    private fun tokensOf(s: String): List<String> {
+        val out = LinkedHashSet<String>()
+        s.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }.forEach { w ->
+            if (w.length >= 2) out.add(w.take(12))
+            if (w.length in 3..12 && w.any { it.code > 0x2E80 }) {
+                for (i in 0 until w.length - 1) out.add(w.substring(i, i + 2))
+            }
+        }
+        return out.toList()
     }
 
     private fun tokenize(s: String): List<String> {

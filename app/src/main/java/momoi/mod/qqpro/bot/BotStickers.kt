@@ -20,6 +20,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
@@ -167,29 +168,83 @@ object BotStickers {
         return names.take(max).joinToString("、")
     }
 
-    /**
-     * 给模型看的可用表情清单：`m1=猫猫一脸痴呆；f2=……`。编号由当前列表顺序决定，
-     * 解析 [表情:编号] 时用同一顺序，所以模型每次看到的都是最新概括。
-     */
-    fun catalog(maxChars: Int = 1800): String {
+    private val lastFavRefresh = AtomicLong(0L)
+
+    /** 收藏表情还没加载到时按 2 分钟一次节流后台刷新（提示词构建/收到消息时调用）。 */
+    fun ensureFavsLoadedAsync() {
+        if (!BotConfig.favEmojiEnabled.value) return
         ensureLoadedFromDisk()
-        val lines = ArrayList<String>()
-        synchronized(lock) {
-            if (BotConfig.stickerEnabled.value) {
-                all.forEachIndexed { i, s ->
-                    lines.add("m${i + 1}=${labelOf(s).replace('\n', ' ')}")
-                }
+        if (synchronized(lock) { favs.isNotEmpty() }) return
+        val now = System.currentTimeMillis()
+        val last = lastFavRefresh.get()
+        if (now - last < 120_000L) return
+        if (!lastFavRefresh.compareAndSet(last, now)) return
+        refreshAsync()
+    }
+
+    /**
+     * 收藏表情清单（模型优先用的个人表情）：`f1=猫猫一脸痴呆；f2=……`。
+     * 编号与 [findFavByRef] 的 f1..fN 顺序一致；[focusText] 非空时把和当前消息相关的排前面，
+     * 方便模型挑贴切的收藏表情；[maxItems]/[maxChars] 控制长度，避免把后面表情都挤掉。
+     */
+    fun favCatalogFor(focusText: String = "", maxChars: Int = 900, maxItems: Int = 36): String {
+        ensureLoadedFromDisk()
+        if (!BotConfig.favEmojiEnabled.value) return ""
+        val focus = focusText.trim().lowercase()
+        val indexed = synchronized(lock) {
+            favs.mapIndexed { i, f -> Triple(i + 1, f, scoreFav(f, focus)) }
+        }
+        if (indexed.isEmpty()) return ""
+        // 相关的排前面，其余保持原顺序；编号用原本的 fN 不变
+        val ordered = indexed.sortedWith(
+            compareByDescending<Triple<Int, Fav, Int>> { it.third }.thenBy { it.first }
+        )
+        val sb = StringBuilder()
+        var shown = 0
+        for ((idx, f, _) in ordered) {
+            if (shown >= maxItems) break
+            val line = "f$idx=${labelOf(f).replace('\n', ' ').take(26)}"
+            if (sb.isNotEmpty() && sb.length + line.length + 1 > maxChars) break
+            if (sb.isNotEmpty()) sb.append('；')
+            sb.append(line)
+            shown++
+        }
+        if (shown < indexed.size) sb.append("；……（还有 ${indexed.size - shown} 个未列出，可写 [表情:随机]）")
+        return sb.toString()
+    }
+
+    private fun scoreFav(f: Fav, focusLower: String): Int {
+        if (focusLower.isEmpty()) return 0
+        val label = (labelOf(f) + " " + f.name).lowercase()
+        var score = 0
+        label.split(Regex("""[\s、,，/|:：]+""")).forEach { w ->
+            if (w.length >= 2 && focusLower.contains(w)) score += 10
+        }
+        // 中文二元组重合：消息里出现「笑」「开心」等字眼能带出相关表情
+        val cjk = label.filter { it.code > 0x2E80 }
+        for (i in 0 until focusLower.length - 1) {
+            val a = focusLower[i]
+            val b = focusLower[i + 1]
+            if (a.code > 0x2E80 || b.code > 0x2E80) {
+                val bg = "$a$b"
+                if (cjk.contains(bg)) score += 1
             }
-            if (BotConfig.favEmojiEnabled.value) {
-                favs.forEachIndexed { i, f ->
-                    lines.add("f${i + 1}=${labelOf(f).replace('\n', ' ')}")
-                }
-            }
+        }
+        return score
+    }
+
+    /** 商城表情包清单：`m1=猫猫一脸痴呆；m2=……`（独立预算，不会挤掉收藏表情）。 */
+    fun stickerCatalog(maxChars: Int = 700, maxItems: Int = 28): String {
+        ensureLoadedFromDisk()
+        if (!BotConfig.stickerEnabled.value) return ""
+        val lines = synchronized(lock) {
+            all.mapIndexed { i, s -> "m${i + 1}=${labelOf(s).replace('\n', ' ').take(24)}" }
         }
         if (lines.isEmpty()) return ""
         val sb = StringBuilder()
         var shown = 0
         for (line in lines) {
+            if (shown >= maxItems) break
             if (sb.isNotEmpty() && sb.length + line.length + 1 > maxChars) break
             if (sb.isNotEmpty()) sb.append('；')
             sb.append(line)
@@ -197,6 +252,16 @@ object BotStickers {
         }
         if (shown < lines.size) sb.append("；……（还有 ${lines.size - shown} 个未列出）")
         return sb.toString()
+    }
+
+    /**
+     * 给模型看的可用表情清单：`m1=猫猫一脸痴呆；f2=……`。编号由当前列表顺序决定，
+     * 解析 [表情:编号] 时用同一顺序，所以模型每次看到的都是最新概括。
+     */
+    fun catalog(maxChars: Int = 1800): String {
+        val fav = favCatalogFor("", maxChars / 2, 24)
+        val stk = stickerCatalog(maxChars / 2, 24)
+        return listOf(fav, stk).filter { it.isNotBlank() }.joinToString("；")
     }
 
     fun statusText(): String {
@@ -416,9 +481,10 @@ object BotStickers {
                 }
             }
         }
+        // 收藏表情优先概括：提示词里优先让模型用收藏表情，别让商城表情包把额度/时间占完
         val jobs = ArrayList<CaptionJob>()
-        stickerJobs.forEach { (key, s) -> jobs.add(CaptionJob(key, stickerImageFile(s))) }
         favJobs.forEach { (key, f) -> jobs.add(CaptionJob(key, runCatching { resolveFavFile(f) }.getOrNull())) }
+        stickerJobs.forEach { (key, s) -> jobs.add(CaptionJob(key, stickerImageFile(s))) }
         val pending = jobs.filter { it.file != null && it.file.isFile }
         Utils.log("bot: sticker describe pending=${pending.size} (no image=${jobs.size - pending.size})")
         if (pending.isEmpty()) return

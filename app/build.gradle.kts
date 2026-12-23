@@ -122,7 +122,7 @@ dependencies {
 }
 
 apkMixin {
-    versionName = "M2.6"
+    versionName = "M2.7"
     targetApk = "source.apk"
     useProcessorCountAsThreadCount = project.properties["useProcessorCountAsThreadCount"] == "true"
 
